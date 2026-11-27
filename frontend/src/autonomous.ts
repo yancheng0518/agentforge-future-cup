@@ -13,6 +13,8 @@ export interface DynamicDecision {
 export interface DynamicVerification {
   index: number; timestamp: string; status: string; isolated: boolean; exit_code: number | null;
   test_count: number; candidate_hash: string; candidate_origin: string; classification: string;
+  sequence?: number; verification_role?: string; receipt_id?: string | null; candidate_sha256?: string;
+  container_invoked?: boolean; failures?: number; errors?: number;
   stdout?: string; stderr?: string; reason?: string;
   verification_kind?: string;
   attestation?: { failures?: number; errors?: number; skipped?: number; passed?: boolean };
@@ -78,6 +80,71 @@ export function currentVerification(run: Run): DynamicVerification | null {
       || (typeof run.candidate_current_hash === 'string' && run.candidate_current_hash !== value.verified_hash)) return null
   return latest
 }
+const evidenceRecord = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value)
+  ? value as Record<string, unknown> : {}
+
+export function verificationRoleLabel(role: unknown): string | undefined {
+  if (role === 'ai_frozen') return 'AI 冻结验收'
+  if (role === 'maintainer') return '维护者独立验收'
+  if (typeof role === 'string' && role) return `验收角色 ${role}`
+}
+
+export function verificationSequence(value: Record<string, unknown>): number | undefined {
+  for (const number of [value.sequence, value.index]) {
+    if (typeof number === 'number' && Number.isSafeInteger(number) && number > 0) return number
+  }
+}
+
+export function verificationIdentity(value: Record<string, unknown>): string {
+  return `${verificationSequence(value) ?? ''}:${typeof value.verification_role === 'string' ? value.verification_role : ''}`
+}
+
+/** The run's legacy list keeps one result per check; role-specific public events carry both receipts. */
+export function recordedVerifications(run: Run): DynamicVerification[] {
+  const results = new Map((dynamicData(run).verifications ?? []).map(item => [verificationIdentity(item), item]))
+  for (const event of run.events ?? []) {
+    if (event.type !== 'verification') continue
+    const data = evidenceRecord(event.data), index = verificationSequence(data)
+    if (!index || !verificationRoleLabel(data.verification_role) || typeof data.status !== 'string') continue
+    const key = verificationIdentity(data)
+    results.set(key, { ...results.get(key), ...data, index, timestamp: event.timestamp } as DynamicVerification)
+  }
+  return [...results.values()].sort((left, right) => left.index - right.index)
+}
+
+export function verificationStatusLabel(status: unknown): string {
+  if (status === 'passed') return '通过'
+  if (status === 'failed') return '未通过'
+  if (status === 'not_executed') return '未执行'
+  if (status === 'blocked') return '受阻'
+  return '未确认'
+}
+
+export function publicationLabel(value: unknown): string | undefined {
+  const publication = evidenceRecord(value)
+  if (publication.status === 'saved') return typeof publication.number === 'number' ? `已保存版本 ${publication.number}` : '已保存版本'
+  if (publication.status === 'conflict') return '版本存在冲突，未合入'
+  if (publication.status === 'failed') return '保存项目版本失败'
+  if (publication.status === 'not_saved') return publication.completion_unknown === true ? '版本保存未确认' : '未保存新版本'
+}
+
+const gateReasons: Record<string, string> = {
+  passed: '通过', semantic_review_missing: '等待交付质量检查', semantic_review_rejected: '交付质量检查未通过',
+  business_assertion: '验收断言未通过', verification_missing: '缺少当前候选的验收证据',
+  receipt_unavailable: '验收回执不可用', receipt_invalid: '验收回执无法核验', receipt_replayed: '验收回执重复',
+  maintenance_policy_unavailable: '维护者套件不可用', maintenance_environment_mismatch: '维护者验收环境不匹配',
+  web_runtime_mismatch: 'Web 验收环境不匹配', budget_exhausted: '剩余运行时间不足',
+  suite_execution_error: '验收套件执行错误', environment_failure: '隔离执行环境异常',
+}
+export function gateReasonLabel(reason: string): string {
+  return Object.hasOwn(gateReasons, reason) ? gateReasons[reason] : reason
+}
+
+export function completionGateLabel(value: unknown): string | undefined {
+  const gate = evidenceRecord(value)
+  if (gate.disagreement === true) return '两套验收结果不一致'
+  if (typeof gate.reason === 'string') return gateReasonLabel(gate.reason)
+}
 export function generatedAcceptance(run: Run): boolean {
   const value = dynamicData(run)
   return value.intake?.acceptance_origin === 'model_generated' || value.bundle?.provenance.acceptance_origin === 'model_generated'
@@ -117,8 +184,13 @@ export function hasCandidateProject(run: Run): boolean {
   return !!value.bundle || (typeof value.bundle_sha256 === 'string' && value.bundle_sha256.length > 0)
     || !!value.task_graph?.length || !!value.verifications?.length
 }
+export function isAutonomousNetworkFailure(run: Run): boolean {
+  return isAutonomous(run) && run.status === 'failed'
+    && /^模型网络请求失败或超时(?:[；;。.]|$)/.test(run.summary?.trim() ?? '')
+}
 export function failureTitle(run: Run): string {
   if (run.status === 'blocked') return '执行条件受阻，任务尚未完成'
+  if (isAutonomousNetworkFailure(run)) return '模型网络请求失败或超时，本次运行已结束'
   const summary = run.summary ?? ''
   if (/protocol|JSON|输出.*格式|输出.*契约|格式.*重试/i.test(summary)) return '模型输出格式不符合要求，任务已停止'
   if (/HTTP 429/i.test(summary)) return '模型服务限制了请求，任务已停止'
@@ -134,6 +206,7 @@ export function dynamicProgress(run: Run): string {
   const ongoing = ['queued', 'running'].includes(run.status)
   const active = value.task_graph?.filter(task => task.status === 'running') ?? []
   if (ongoing && active.length) return active.map(task => task.title).join(' · ')
+  if (isAutonomousNetworkFailure(run)) return '执行失败'
   if (['failed', 'blocked'].includes(run.status)) return failureTitle(run)
   if (ongoing) {
     let review = ''
@@ -173,7 +246,7 @@ export function dynamicResult(run: Run) {
   if (['failed', 'blocked'].includes(run.status)) return { title: failureTitle(run), tone: 'warning' }
   if (reviewProblems(run).length) return { title: hasCandidateProject(run) ? '验收存在问题，需要复核' : '验收标准尚未通过检查', tone: 'warning' }
   if (value.intake?.status === 'needs_input') return { title: '补充一些信息后继续', tone: 'warning' }
-  if (run.status === 'succeeded' && ['conflict', 'failed'].includes(String((value.publication as { status?: string } | undefined)?.status))) return { title: '开发运行已结束，项目版本尚未更新', tone: 'warning' }
+  if (run.status === 'succeeded' && ['conflict', 'failed', 'not_saved'].includes(String(evidenceRecord(value.publication).status))) return { title: '开发运行已结束，项目版本尚未更新', tone: 'warning' }
   if (run.status === 'succeeded' && currentVerification(run)) return { title: '已完成，并通过本次验收', tone: 'success' }
   if (run.status === 'succeeded') return { title: '执行已结束，验收证据待核对', tone: 'warning' }
   if (run.status === 'needs_human') return { title: '需要你处理', tone: 'warning' }
@@ -207,6 +280,8 @@ export const dynamicStateNames: Record<string, string> = {
   queued: '等待开始', running: '执行中', pending: '待执行', succeeded: '已完成', failed: '失败', cancelled: '已撤销', blocked: '受阻', needs_human: '需要处理',
 }
 export function verificationLabel(verification: DynamicVerification, intake = false): string {
+  const role = verificationRoleLabel(verification.verification_role)
+  if (role) return role
   if (verification.status === 'blocked' || verification.isolated !== true) return '隔离验收未获确认'
   if (verification.classification === 'seeded_defect_baseline') return '预设缺陷基线'
   if (verification.classification === 'seeded_experiment_candidate') return '预设缺陷实验候选'

@@ -1,5 +1,5 @@
 import type { Event, Run } from './types'
-import { projectActivity, projectToolLabel } from './autonomous.ts'
+import { projectActivity, projectToolLabel, verificationRoleLabel, verificationSequence, verificationStatusLabel } from './autonomous.ts'
 
 /** Every replay frame is an observed event, except an explicitly limited snapshot. */
 export interface ReplayFrame {
@@ -36,6 +36,8 @@ const count = (value: unknown) => typeof value === 'number' && Number.isSafeInte
 const terminalStates = new Set(['succeeded', 'failed', 'blocked', 'needs_human'])
 
 function validationCategory(data: Record<string, unknown>) {
+  const role = verificationRoleLabel(data.verification_role)
+  if (role) return { category: 'paired_verification', label: role }
   if (data.classification === 'imported_baseline') return { category: 'imported_baseline', label: '导入项目基线' }
   if (data.classification === 'input_baseline') return { category: 'baseline', label: '初始项目基线' }
   if (data.classification === 'seeded_defect_baseline' || data.classification === 'seeded_experiment_candidate') return { category: 'seeded_defect', label: '预设缺陷实验' }
@@ -48,7 +50,7 @@ function describe(event: Event): { label: string; category: string } {
   if (activity) return { label: activity.label + (event.type === 'tool_started' ? ' · 已请求' : event.type === 'tool_interrupted' ? ' · 中断' : event.type === 'tool_result' ? ` · ${['failed', 'blocked'].includes(string(data.status)) ? '未完成' : '已返回'}` : ''), category: event.type === 'main_edit' ? 'direct_edit' : 'project_tool' }
   if (event.type.startsWith('verification')) {
     const value = validationCategory(data)
-    return { ...value, label: `${value.label} · ${event.type === 'verification_started' ? '已请求' : event.type === 'verification_interrupted' ? '中断' : data.status === 'passed' ? '通过' : data.status === 'failed' ? '未通过' : '未确认'}` }
+    return { ...value, label: `${value.label} · ${event.type === 'verification_started' ? '已请求' : event.type === 'verification_interrupted' ? '中断' : verificationStatusLabel(data.status)}` }
   }
   if (event.type === 'model_request' && data.format_retry === true) return { label: '发送格式重试', category: 'format_retry' }
   if (event.type === 'format_error') return { label: data.retry_scheduled ? '输出格式错误，等待重试' : '输出格式错误，停止重试', category: 'protocol_failure' }
@@ -59,7 +61,8 @@ function describe(event: Event): { label: string; category: string } {
     intake_revision: ['修订验收契约', 'planning'], intake_needs_input: ['需要补充需求', 'planning'],
     intake_rejected: ['生成验收未通过检查', 'planning'], controller_decision: ['主 Agent 作出决定', 'planning'],
     decision_rejected: ['决定被拒绝，未按该决定执行', 'decision_rejected'], plan_revision: ['更新实际任务计划', 'planning'],
-    dispatch: ['分配就绪任务', 'dispatch'], task_result: ['子 Agent 提交结果', 'execution'],
+    dispatch: ['分配就绪任务', 'dispatch'], schedule_decision: ['本波没有派发任务', 'dispatch'], task_result: ['子 Agent 提交结果', 'execution'],
+    completion_gate: ['核对候选完成条件', 'review'], project_revision_recovery: ['复核项目版本保存结果', 'publication'],
     task_interrupted: ['子任务中断', 'interruption'], interrupted_recovery: ['恢复中断记录，未重放请求', 'interruption'],
     integrity_failure: ['候选完整性未确认', 'interruption'], posthoc_review: ['事后核查', 'posthoc'],
     contract_review_started: ['开始契约检查', 'review'], contract_review: ['契约检查结果', 'review'],
@@ -93,7 +96,8 @@ export function buildReplay(run: Run): { frames: ReplayFrame[]; limited: boolean
     keyed.set(key, normalized)
   }
   const events = [...keyed.values()].sort((a, b) => Number(a.id) - Number(b.id))
-  if (events[0]?.type !== 'created') return limitedReplay(run, '记录缺少运行起点，只能查看最终记录，不能完整回放。')
+  const startsWithAdmission = events[0]?.type === 'admission_acquired'
+  if (events[startsWithAdmission ? 1 : 0]?.type !== 'created') return limitedReplay(run, '记录缺少运行起点，只能查看最终记录，不能完整回放。')
   if (terminalStates.has(run.status) && !events.some(event => event.type === 'terminal' || event.type === 'interrupted_recovery')) {
     return limitedReplay(run, '记录缺少运行终态事件，只能查看最终记录。')
   }
@@ -234,9 +238,28 @@ export function projectFrame(run: Run, frames: ReplayFrame[], cursor: number): G
         edge(node.id, 'main', 'feedback', '子任务结果', event)
       }
     }
+    if (event.type === 'dispatch' || event.type === 'schedule_decision') {
+      const decisions = list(data.decisions).map(object).filter(item => string(item.task_id))
+      if (decisions.length) {
+        const schedule = { wave: data.wave, strategyVersion: data.strategy_version, tokenScope: data.token_load_scope }
+        main.details.scheduling = { ...schedule, decisions }
+        for (const decision of decisions) {
+          const node = nodes.get(taskKey(string(decision.task_id)))
+          if (node) { node.details.scheduling = { ...schedule, decisions: [decision] }; mark(node, event) }
+        }
+      }
+    }
     if (event.type.startsWith('verification')) {
-      const index = count(data.index), id = `test:${index || event.id}`
-      const node = ensure(id, 'tool', `Docker 验收 ${index || ''}`.trim())
+      const index = verificationSequence(data), role = string(data.verification_role)
+      // Roleless preparation and legacy results share the first slot. Other roles keep independent results.
+      const id = `test:${index ?? event.id}${role && role !== 'ai_frozen' ? `:${role}` : ''}`
+      const title = verificationRoleLabel(role) ?? 'Docker 验收'
+      const node = ensure(id, 'tool', `${title} ${index ?? ''}`.trim())
+      if (event.type === 'verification_interrupted' && !role && node.details.verification_role) {
+        main.details.verificationInterruption = data
+        continue
+      }
+      if (role) node.label = `${title} ${index ?? ''}`.trim()
       node.details = { ...node.details, ...data }; mark(node, event)
       if (event.type === 'verification_started') {
         node.status = 'preparing'; node.summary = '已请求验收，等待容器回执'; node.details.isolationConfirmed = false
@@ -244,17 +267,21 @@ export function projectFrame(run: Run, frames: ReplayFrame[], cursor: number): G
         node.status = 'interrupted'; node.summary = string(data.reason) || '验收中断，未获完整回执'; node.details.isolationConfirmed = false
       } else if (event.type === 'verification') {
         const confirmed = data.isolated === true && data.container_invoked === true
-        node.status = confirmed ? string(data.status) || 'unknown' : 'blocked'
+        node.status = confirmed || data.status === 'not_executed' ? string(data.status) || 'unknown' : 'blocked'
         // Do not retain the preparation event's container_confirmed=false or
         // stage=preparing alongside a completed runtime receipt.
         node.details = { ...data, isolationConfirmed: confirmed,
           startObserved: node.eventIds.some(idValue => snapshot.visibleEvents.some(item => String(item.id) === idValue && item.type === 'verification_started')) }
-        node.summary = `${validationCategory(data).label}：${confirmed ? data.status === 'passed' ? '通过' : '未通过' : '隔离未确认'}${count(data.test_count) ? `，${count(data.test_count)} 项` : ''}`
+        const result = confirmed || role ? verificationStatusLabel(node.status) : '隔离未确认'
+        node.summary = `${validationCategory(data).label}：${result}${count(data.test_count) ? `，${count(data.test_count)} 项` : ''}`
         edge(node.id, 'main', 'feedback', `${validationCategory(data).label}反馈`, event)
         main.details.lastVerification = data
+        if (role === 'maintainer' && string(data.receipt_id)) main.details.maintainerReceiptObserved = true
       }
       edge('main', node.id, 'verification', '运行验收工具', event)
     }
+    if (event.type === 'completion_gate') main.details.completionGate = data
+    if (event.type === 'project_revision' || event.type === 'project_revision_recovery') main.details.publication = data
     if (event.type === 'contract_review_started' || event.type === 'contract_review') {
       const index = count(data.proposal_index) || count(data.index) || event.id
       activeContract = `review:contract:${index}`
@@ -307,6 +334,7 @@ export function projectFrame(run: Run, frames: ReplayFrame[], cursor: number): G
       mark(node, event)
     }
     if (event.type === 'terminal') {
+      if (Object.keys(object(data.publication)).length) main.details.publication = data.publication
       snapshot.status = string(data.status) || 'unknown'; snapshot.summary = string(data.summary) || event.message
       main.status = snapshot.status; main.summary = snapshot.summary
       for (const node of nodes.values()) if (node.id !== 'main' && ['running', 'preparing', 'requested'].includes(node.status)) {
@@ -330,7 +358,8 @@ function finalSnapshot(run: Run, frame: ReplayFrame, cursor: number): GraphSnaps
   snapshot.status = posthoc.passed === false ? 'needs_human' : run.status
   snapshot.summary = posthoc.passed === false ? string(posthoc.summary) : run.summary || '仅有最终记录'
   snapshot.nodes.push({ id: 'main', kind: 'controller', label: '主 Agent · 最终记录', status: snapshot.status,
-    summary: snapshot.summary, writePaths: [], dependsOn: [], eventIds: [], details: { requirement: run.requirement, originalStatus: run.status, replayUnavailable: true } })
+    summary: snapshot.summary, writePaths: [], dependsOn: [], eventIds: [], details: { requirement: run.requirement,
+      originalStatus: run.status, replayUnavailable: true, publication: object(run.publication) } })
   const tasks = list(run.task_graph).length ? list(run.task_graph) : list(run.steps)
   for (const value of tasks) {
     const task = object(value), id = string(task.id)
@@ -343,7 +372,11 @@ function finalSnapshot(run: Run, frame: ReplayFrame, cursor: number): GraphSnaps
   for (const value of list(run.verifications)) {
     const verification = object(value)
     const confirmed = verification.isolated === true && verification.container_invoked === true
-    snapshot.nodes.push({ id: `test:${verification.index}`, kind: 'tool', label: `Docker 验收 ${verification.index}`,
+    const role = string(verification.verification_role)
+    const id = verificationSequence(verification) ?? snapshot.nodes.length
+    const label = verificationRoleLabel(role) ?? 'Docker 验收'
+    if (role === 'maintainer' && string(verification.receipt_id)) snapshot.nodes[0].details.maintainerReceiptObserved = true
+    snapshot.nodes.push({ id: `test:${id}${role && role !== 'ai_frozen' ? `:${role}` : ''}`, kind: 'tool', label: `${label} ${id}`,
       status: confirmed ? string(verification.status) || 'unknown' : 'blocked',
       writePaths: [], dependsOn: [], details: { ...verification, isolationConfirmed: confirmed, startObserved: false, replayUnavailable: true },
       eventIds: [], summary: `${validationCategory(verification).label}：${confirmed ? verification.status === 'passed' ? '通过' : '未通过' : '隔离未确认'}` })

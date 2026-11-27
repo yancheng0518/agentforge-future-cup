@@ -1,5 +1,4 @@
 """Separate API/data store for model-directed runs; legacy records stay untouched."""
-import asyncio
 import hashlib
 import io
 import json
@@ -10,6 +9,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .autonomous import AutonomousEngine
+from .autonomous_admission import AdmissionUnavailable
 from .runtime import Runtime
 from .autonomous_sandbox import _sources
 from .storage import Store
@@ -32,7 +32,6 @@ def mount_autonomous(app, root, data_dir):
     store = Store(data_dir / "agentforge.sqlite3")
     runtime = Runtime(root, data_dir)
     engine = AutonomousEngine(store, runtime)
-    create_lock = asyncio.Lock()
     router = APIRouter(prefix="/api/autonomous")
 
     def require_run(run_id):
@@ -46,14 +45,13 @@ def mount_autonomous(app, root, data_dir):
         health = await runtime.health()
         if not health["model"]["configured"] or not health["sandbox"]["available"]:
             raise HTTPException(409, "需要真实模型配置和 Docker 才能启动；不会切换为模拟执行")
-        async with create_lock:
-            if sum(not task.done() for task in engine.tasks.values()) >= 2:
-                raise HTTPException(429, "最多并发 2 个动态运行")
-            try:
-                run = engine.create_run_from_requirement(body.requirement, body.budget)
-            except (ValueError, RuntimeError) as exc:
-                raise HTTPException(422, str(exc)) from None
-            engine.start(run["id"])
+        try:
+            run = engine.submit_admitted("request", lambda run_id: engine.create_run_from_requirement(
+                body.requirement, body.budget, run_id=run_id))
+        except AdmissionUnavailable as exc:
+            raise admission_error(exc) from None
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(422, str(exc)) from None
         return {key: value for key, value in run.items() if key != "bundle"}
 
     @router.post("/runs", status_code=201)
@@ -61,17 +59,17 @@ def mount_autonomous(app, root, data_dir):
         health = await runtime.health()
         if not health["model"]["configured"] or not health["sandbox"]["available"]:
             raise HTTPException(409, "动态运行需要真实模型配置和 Docker；不会切换模拟或主机执行")
-        async with create_lock:
-            if sum(not task.done() for task in engine.tasks.values()) >= 2:
-                raise HTTPException(429, "最多并发 2 个动态运行")
-            try:
-                web = (body.bundle.get('provenance') or {}).get('web')
-                if web:
-                    await app.state.validate_web_runtime(web)
-                run = engine.create_run(body.bundle, body.budget)
-            except (ValueError, RuntimeError) as exc:
-                raise HTTPException(422, str(exc)) from None
-            engine.start(run["id"])
+        try:
+            provenance = body.bundle.get("provenance")
+            web = provenance.get("web") if isinstance(provenance, dict) else None
+            if web:
+                await app.state.validate_web_runtime(web)
+            run = engine.submit_admitted("bundle", lambda run_id: engine.create_run(
+                body.bundle, body.budget, run_id=run_id))
+        except AdmissionUnavailable as exc:
+            raise admission_error(exc) from None
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(422, str(exc)) from None
         return {k: v for k, v in run.items() if k != "bundle"}
 
     @router.get("/runs")
@@ -150,3 +148,9 @@ def mount_autonomous(app, root, data_dir):
     from .projects_api import mount_projects
     mount_projects(app, root, data_dir.parent, engine)
     return engine
+
+
+def admission_error(exc, capacity_detail="最多并发 2 个动态运行"):
+    if exc.reason == "capacity_full":
+        return HTTPException(429, capacity_detail)
+    return HTTPException(503, "动态运行正在关闭，请在工作台启动后重新提交")

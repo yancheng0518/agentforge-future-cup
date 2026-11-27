@@ -167,7 +167,10 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sha256:" + "a" * 64, command)
         self.assertEqual(command.count("--mount"), 3)
         self.assertTrue(all("readonly" in command[index + 1] for index, value in enumerate(command) if value == "--mount"))
-        self.assertEqual(self.command_calls[-1][0][1:3], ["rm", "-f"])
+        self.assertIn(self.sandbox._ownership_filter(), command)
+        self.assertEqual(result["cleanup"]["status"], "confirmed_absent")
+        self.assertEqual(result["cleanup"]["observed_before"], 0)
+        self.assertFalse(any(args[1:3] == ["rm", "-f"] for args, _ in self.command_calls))
         self.assertTrue((self.runtime._run_dir("run") / result["result_record"]).exists())
 
     async def test_docker_unavailable_does_not_fallback(self):
@@ -208,37 +211,58 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertIn("变化", result["reason"])
 
-    async def test_timeout_cleans_up_container_and_keeps_evidence(self):
-        await self.sandbox.prepare("run", BUNDLE)
+    def _failed_validation_transport(self, error):
         original = self.runtime._command.side_effect
+        identity = "b" * 64
+        name = None
+        present = False
+
         async def command(args, timeout=8):
+            nonlocal name, present
             if args[1] == "run":
-                raise TimeoutError()
+                name = args[args.index("--name") + 1]
+                present = True
+                raise error
+            if args[1:3] == ["container", "ls"]:
+                self.assertIn("label=" + self.sandbox._ownership_filter(), args)
+                self.assertIn(f"name=^/{name}$", args)
+                self.command_calls.append((args, timeout))
+                return 0, identity if present else "", ""
+            if args[1:3] == ["rm", "-f"]:
+                self.assertEqual(args[3:], [identity])
+                self.command_calls.append((args, timeout))
+                present = False
+                return 0, "", ""
             return await original(args, timeout)
         self.runtime._command.side_effect = command
+
+    def _assert_removal_and_recheck(self, result):
+        self.assertEqual([args[1:3] for args, _ in self.command_calls[-3:]],
+                         [["container", "ls"], ["rm", "-f"], ["container", "ls"]])
+        self.assertEqual(result["cleanup"], {"status": "confirmed_absent", "removal_confirmed": True,
+                                             "observed_before": 1, "observed_after": 0})
+
+    async def test_timeout_cleans_up_container_and_keeps_evidence(self):
+        await self.sandbox.prepare("run", BUNDLE)
+        self._failed_validation_transport(TimeoutError())
         result = await self.sandbox.test("run")
         self.assertEqual(result["status"], "blocked")
         self.assertFalse(result["isolated"])
         self.assertTrue(result["container_invoked"])
-        self.assertEqual(self.command_calls[-1][0][1:3], ["rm", "-f"])
+        self._assert_removal_and_recheck(result)
         self.assertTrue((self.runtime._run_dir("run") / result["result_record"]).exists())
 
     async def test_cancelled_docker_retains_unknown_result_and_cleans_up(self):
         await self.sandbox.prepare("run", BUNDLE)
-        original = self.runtime._command.side_effect
-        async def command(args, timeout=8):
-            if args[1] == "run":
-                raise asyncio.CancelledError()
-            return await original(args, timeout)
-        self.runtime._command.side_effect = command
+        self._failed_validation_transport(asyncio.CancelledError())
         with self.assertRaises(asyncio.CancelledError):
             await self.sandbox.test("run")
-        self.assertEqual(self.command_calls[-1][0][1:3], ["rm", "-f"])
         records = list((self.runtime._run_dir("run") / "evidence").glob("*-validation-result-*.json"))
         self.assertEqual(len(records), 1)
         result = json.loads(records[0].read_text(encoding="utf-8"))
         self.assertTrue(result["completion_unknown"])
         self.assertFalse(result["isolated"])
+        self._assert_removal_and_recheck(result)
 
 
 if __name__ == "__main__":

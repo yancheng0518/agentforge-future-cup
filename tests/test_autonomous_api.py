@@ -87,8 +87,8 @@ def test_new_endpoints_and_store_leave_17_legacy_records_untouched(tmp_path):
             legacy.event(f"legacy-{number}", "original", "Preserve immutable original evidence")
         before = deepcopy(legacy.runs())
         before_events = {r["id"]: legacy.events(r["id"]) for r in before}
-        engine.start = Mock()
-        async with client_for(app) as client:
+        engine.start = Mock(side_effect=lambda _: asyncio.create_task(asyncio.Event().wait()))
+        async with app.router.lifespan_context(app), client_for(app) as client:
             result = await client.post("/api/autonomous/runs", json={"bundle": BUNDLE})
             assert result.status_code == 201
             value = result.json()
@@ -158,8 +158,8 @@ def test_new_endpoints_keep_existing_origin_and_host_protection(tmp_path):
 def test_candidate_is_explicitly_unavailable_before_prepare(tmp_path):
     async def scenario():
         app, engine = make_app(tmp_path)
-        engine.start = Mock()
-        async with client_for(app) as client:
+        engine.start = Mock(side_effect=lambda _: asyncio.create_task(asyncio.Event().wait()))
+        async with app.router.lifespan_context(app), client_for(app) as client:
             run_id = (await client.post("/api/autonomous/runs", json={"bundle": BUNDLE})).json()["id"]
             assert (await client.get(f"/api/autonomous/runs/{run_id}/candidate")).status_code == 409
     asyncio.run(scenario())

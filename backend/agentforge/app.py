@@ -58,19 +58,30 @@ def create_app(root=None, data_dir=None, runtime=None):
     engine = Engine(store, runtime)
     apply_lock = asyncio.Lock()
 
+    async def drain(app):
+        await app.state.autonomous_engine.close()
+        active = [task for task in engine.tasks.values() if not task.done()]
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        await app.state.web_close()
+
     @asynccontextmanager
     async def lifespan(app):
         store.recover_interrupted()
-        app.state.autonomous_engine.recover_interrupted()
+        autonomous = app.state.autonomous_engine
+        project_intents = app.state.project_intents()
+        autonomous.recover_interrupted(project_intents)
+        await app.state.project_recover()
+        await autonomous.reconcile_validation_containers("startup")
         await app.state.web_recover()
-        yield
-        active = [t for runner in (engine, app.state.autonomous_engine)
-                  for t in runner.tasks.values() if not t.done()]
-        for task in active:
-            task.cancel()
-        if active:
-            await asyncio.gather(*active, return_exceptions=True)
-        await app.state.web_close()
+        autonomous.recover_admitted(project_intents)
+        try:
+            yield
+        finally:
+            if not hasattr(app.state, "shutdown_task"):
+                app.state.shutdown_task = asyncio.create_task(drain(app))
+            await asyncio.shield(app.state.shutdown_task)
 
     app = FastAPI(title="AgentForge local workbench", version="0.1.0", lifespan=lifespan)
     app.state.store, app.state.engine, app.state.runtime = store, engine, runtime

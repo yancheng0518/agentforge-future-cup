@@ -27,14 +27,14 @@ def setup(tmp_path):
     engine.runtime.health = AsyncMock(return_value={'model': {'configured': True}, 'sandbox': {'available': True}})
     engine.runtime._post = Mock(side_effect=AssertionError('No model calls allowed'))
     engine.runtime._command = AsyncMock(side_effect=AssertionError('No Docker allowed'))
-    engine.start = Mock()
+    engine.start = Mock(side_effect=lambda _: asyncio.create_task(asyncio.Event().wait()))
     return app, engine, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver')
 
 
 def test_import_continue_idempotency_configuration_freeze_and_project_history(tmp_path):
     async def scenario():
         app, engine, client = setup(tmp_path)
-        async with client:
+        async with app.router.lifespan_context(app), client:
             imported = await client.post('/api/projects/import', json={'name': 'Unit project', 'files': FILES})
             assert imported.status_code == 201
             project = imported.json()
@@ -86,7 +86,7 @@ def test_cross_project_refs_and_mock_override_are_rejected_without_creating_run(
 def test_only_matching_verified_candidate_is_published_as_new_revision(tmp_path):
     async def scenario():
         app, engine, client = setup(tmp_path)
-        async with client:
+        async with app.router.lifespan_context(app), client:
             project = (await client.post('/api/projects/import', json={'name':'Test', 'files':FILES})).json()
             body = {'base_revision_id':project['head_revision_id'], 'requirement':'Add feature', 'idempotency_key':'unit-publish-001'}
             run = (await client.post('/api/projects/' + project['id'] + '/runs', json=body)).json()

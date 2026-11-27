@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { api, post } from './api'
+import { api, ApiError, post } from './api'
 import type { Event, Health, Run, Step, TaskDefinition } from './types'
 import { Management } from './Management'
 import { getRunSummary, getTestEvidence, runTitle, runUserMessage } from './conversation'
@@ -13,6 +13,7 @@ import type { DynamicExport, DynamicRecord } from './autonomous'
 
 type View = 'tasks' | 'projects' | 'agents' | 'knowledge'
 type Panel = 'changes' | 'validation' | 'activity' | 'project' | 'graph' | null
+type RunReadError = { id: string; kind: 'missing' | 'temporary'; message: string }
 const stateNames: Record<string, string> = { queued: '等待开始', running: '进行中', succeeded: '已完成', failed: '执行失败', blocked: '执行受阻', needs_human: '需要处理', pending: '待执行', skipped: '已跳过', cancelled: '已撤销' }
 const eventNames: Record<string, string> = { schedule: '分工', tool: '工具', agent: 'Agent 输出', validation: '验证', feedback: '修正反馈', status: '状态', error: '错误', snapshot: '快照', controller_decision: '主 Agent 决策', plan_revision: '计划调整', dispatch: '子 Agent 分工', task_result: '子 Agent 结果', verification: 'Docker 验收', verification_started: '准备验收', verification_interrupted: '验收中断', model_request: '模型请求', model_response: '模型响应', format_error: '格式重试', intake_started: '整理需求', intake_completed: '需求与验收已冻结', terminal: '执行结束', created: '建立任务', decision_rejected: '决定未执行', integrity_failure: '完整性检查失败', contract_review: '验收契约检查', contract_review_started: '检查验收契约', quality_review: '交付质量检查', quality_review_started: '检查交付质量', posthoc_review: '事后复核', main_edit: '主 Agent 直接修改', tool_started: '请求项目工具', tool_result: '项目工具结果', tool_interrupted: '项目工具中断', budget_reserve_blocked: '保留收尾预算', budget_finalizing: '收尾验证', budget_finalization_stopped: '收尾未完成', budget_finalized: '收尾检查完成' }
 const examples = [
@@ -79,6 +80,7 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [runReadError, setRunReadError] = useState<RunReadError | null>(null)
   const [notice, setNotice] = useState('')
   const [pollVersion, setPollVersion] = useState(0)
   const [refreshing, setRefreshing] = useState(false)
@@ -114,6 +116,12 @@ export default function App() {
     setPanelState(next)
   }, [])
 
+  const openHistorySearch = useCallback(() => {
+    setSearchOpen(true)
+    if (window.innerWidth <= 760) setMobileNav(true)
+    searchInput.current?.focus()
+  }, [])
+
   const refresh = useCallback(async () => {
     setRefreshing(true)
     try {
@@ -138,10 +146,16 @@ export default function App() {
   const panelOpen = panel !== null
   const modalPanel = narrow || (panel === 'graph' && graphExpanded)
   const modalPanelOpen = panelOpen && modalPanel
+  const currentReadError = runReadError?.id === selectedRun ? runReadError : null
+  const missingRun = currentReadError?.kind === 'missing'
+  const displayedError = error || (view === 'tasks' && currentReadError?.kind === 'temporary' ? currentReadError.message : '')
   useEffect(() => { setGraphExpanded(false) }, [selectedRun, panel])
   useEffect(() => {
     if (!modalPanelOpen) return
-    detailPanel.current?.querySelector<HTMLButtonElement>('button[aria-current="page"], button')?.focus()
+    const detail = detailPanel.current
+    const currentTab = detail?.querySelector<HTMLButtonElement>('.detail-header button[aria-current="page"]')
+    const initialFocus = currentTab ?? detail?.querySelector<HTMLButtonElement>('button')
+    initialFocus?.focus()
   }, [modalPanelOpen])
   useEffect(() => {
     if (panelOpen || !panelOpener.current) return
@@ -161,30 +175,44 @@ export default function App() {
   useEffect(() => {
     const navigate = () => {
       const id = selectedFromLocation(), projectId = projectFromLocation()
-      selection.current = id; navigationVersion.current++; setSelectedRun(id); setRun(null)
+      if (selection.current !== id) {
+        setRun(null); setRunReadError(null); setError(''); setNotice('')
+      }
+      selection.current = id; navigationVersion.current++; setSelectedRun(id)
       setSelectedProject(projectId || null); setProjectDraft(''); setView(projectId !== null ? 'projects' : 'tasks'); setPanel(null)
     }
     window.addEventListener('hashchange', navigate)
     return () => window.removeEventListener('hashchange', navigate)
   }, [])
   useEffect(() => {
-    if (!selectedRun) { setRun(null); return }
+    if (!selectedRun || missingRun) { setRun(null); return }
     let cancelled = false
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
       try {
         const response = await api<Run | DynamicExport>(runEndpoint(selectedRun))
         const next = selectedRun.startsWith('auto:') ? normalizeAutonomous((response as DynamicExport).run, response as DynamicExport) : response as Run
-        if (cancelled) return
+        if (cancelled || selection.current !== selectedRun) return
+        setRunReadError(null)
         setRun(next)
         setRuns(previous => [next, ...previous.filter(item => item.id !== next.id)].sort((a, b) => b.created_at.localeCompare(a.created_at)))
         if (['queued', 'running'].includes(next.status) || awaitsProjectPublication(next)) timer = setTimeout(poll, 1000)
-      } catch (e) { if (!cancelled) { setError(e instanceof Error ? e.message : String(e)); timer = setTimeout(poll, 5000) } }
+      } catch (e) {
+        if (cancelled || selection.current !== selectedRun) return
+        const message = e instanceof Error ? e.message : String(e)
+        if (e instanceof ApiError && e.status === 404) {
+          setRunReadError({ id: selectedRun, kind: 'missing', message })
+          setRun(null); setPanel(null); setConfirmApply(false)
+          return
+        }
+        setRunReadError({ id: selectedRun, kind: 'temporary', message })
+        timer = setTimeout(poll, 5000)
+      }
     }
     setRun(previous => previous?.id === selectedRun ? previous : null)
     void poll()
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [selectedRun, pollVersion])
+  }, [selectedRun, missingRun, pollVersion, setPanel])
   const running = !!run && ['queued', 'running'].includes(run.status)
   const hasActiveRuns = runs.some(item => ['queued', 'running'].includes(item.status))
   useEffect(() => {
@@ -210,12 +238,12 @@ export default function App() {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
         if (modalPanelOpen) return
-        setSearchOpen(true); if (window.innerWidth <= 760) setMobileNav(true)
+        openHistorySearch()
       }
       if (event.key === 'Escape') { setPanel(null); setEnvironmentOpen(false) }
     }
     window.addEventListener('keydown', shortcut); return () => window.removeEventListener('keydown', shortcut)
-  }, [modalPanelOpen, setPanel])
+  }, [modalPanelOpen, openHistorySearch, setPanel])
 
   const autonomousRun = isAutonomous(run)
   const activeTaskId = run?.task_id ?? 'completion'
@@ -252,7 +280,7 @@ export default function App() {
   function selectRun(id: string | null) {
     selection.current = id; navigationVersion.current++
     setSelectedRun(id); setRun(previous => previous?.id === id ? previous : null); setView('tasks')
-    setError(''); setNotice(''); setPanel(null); setMobileNav(false); setConfirmApply(false)
+    setError(''); setRunReadError(null); setNotice(''); setPanel(null); setMobileNav(false); setConfirmApply(false)
     window.history.replaceState(null, '', id ? `#task=${encodeURIComponent(id)}` : window.location.pathname)
   }
   function newTask() { selectRun(null); requestAnimationFrame(() => input.current?.focus()) }
@@ -338,7 +366,7 @@ export default function App() {
   }
   function openProject(id: string | null) {
     selection.current = null; navigationVersion.current++; setSelectedRun(null); setRun(null)
-    setSelectedProject(id); setView('projects'); setPanel(null); setMobileNav(false); setError(''); setNotice('')
+    setSelectedProject(id); setView('projects'); setPanel(null); setMobileNav(false); setError(''); setRunReadError(null); setNotice('')
     window.history.replaceState(null, '', `#project=${encodeURIComponent(id || '')}`)
   }
   function openProjectRun(record: DynamicRecord | string) {
@@ -370,9 +398,12 @@ export default function App() {
     <aside className="sidebar desktop-sidebar" inert={modalPanelOpen}>{navigation}</aside>
     <dialog aria-label="任务导航" className="mobile-navigation" ref={mobileDialog} inert={modalPanelOpen} onCancel={() => setMobileNav(false)} onClose={() => setMobileNav(false)}>{mobileNav && navigation}</dialog>
     <div className="main-shell">
-      <header className="workspace-header" inert={modalPanelOpen}><div className="header-leading"><button className="icon-button mobile-only" aria-label="打开任务导航" onClick={() => setMobileNav(true)}><Icon name="panel" /></button><button className="project-label" onClick={() => view === 'projects' ? openProject(null) : setPanel(panel === 'project' ? null : 'project')}><Icon name="folder" size={17} /><span>{run && !autonomousRun ? '历史示例项目' : 'Python 项目'}</span><Icon name="chevron" size={12} /></button><span className="header-divider">/</span><span className="header-title">{view === 'projects' ? '项目工作区' : view === 'agents' ? 'Agent 设置' : view === 'knowledge' ? '知识资料' : run ? titleOf(run) : selectedRun ? '读取任务…' : '新任务'}</span></div><button className={`environment-button ${!health?.sandbox.available ? 'warning-text' : ''}`} onClick={() => setEnvironmentOpen(value => !value)} aria-expanded={environmentOpen}><span className={`connection-dot ${health?.sandbox.available ? 'connected' : ''}`} /><span>{loading ? '连接中' : !health ? '未连接' : health.sandbox.available ? '环境就绪' : '需要启动隔离环境'}</span><Icon name="settings" size={15} /></button></header>
+      <header className="workspace-header" inert={modalPanelOpen}><div className="header-leading"><button className="icon-button mobile-only" aria-label="打开任务导航" onClick={() => setMobileNav(true)}><Icon name="panel" /></button><button className="project-label" onClick={() => view === 'projects' ? openProject(null) : setPanel(panel === 'project' ? null : 'project')}><Icon name="folder" size={17} /><span>{run && !autonomousRun ? '历史示例项目' : 'Python 项目'}</span><Icon name="chevron" size={12} /></button><span className="header-divider">/</span><span className="header-title">{view === 'projects' ? '项目工作区' : view === 'agents' ? 'Agent 设置' : view === 'knowledge' ? '知识资料' : missingRun ? '任务不可用' : run ? titleOf(run) : selectedRun ? '读取任务…' : '新任务'}</span></div><button className={`environment-button ${!health?.sandbox.available ? 'warning-text' : ''}`} onClick={() => setEnvironmentOpen(value => !value)} aria-expanded={environmentOpen}><span className={`connection-dot ${health?.sandbox.available ? 'connected' : ''}`} /><span>{loading ? '连接中' : !health ? '未连接' : health.sandbox.available ? '环境就绪' : '需要启动隔离环境'}</span><Icon name="settings" size={15} /></button></header>
       {environmentOpen && <section className="environment-details" aria-label="运行环境" inert={modalPanelOpen}><div><strong>运行环境</strong><button className="text-button" disabled={refreshing} onClick={() => void refresh()}><Icon name="refresh" size={14} />{refreshing ? '检查中…' : '重新检查'}</button></div><p>{health ? '后端已连接' : '后端未连接'} · {health?.sandbox.available ? 'Docker 隔离环境可用' : health?.sandbox.reason ?? '请启动项目的前后端服务。'}</p><p>{liveReady ? `默认模型：${health?.model.model}。${health?.model.verified ? '当前服务已验证模型调用。' : '已读取本地配置；实际可用性以本次调用结果为准。'}` : '真实模型尚未配置，请在本地 .env 中配置后重新连接。'}</p></section>}
-      {error && <div className="message error-message" role="alert" inert={modalPanelOpen}><Icon name="alert" /><span>{error}</span><button className="text-button" onClick={() => { void refresh(); setPollVersion(value => value + 1) }}>重新连接</button><button className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}><Icon name="close" size={16} /></button></div>}
+      {displayedError && <div className="message error-message" role="alert" inert={modalPanelOpen}><Icon name="alert" /><span>{displayedError}</span><button className="text-button" onClick={() => { void refresh(); setPollVersion(value => value + 1) }}>重新连接</button><button className="icon-button" aria-label="关闭错误提示" onClick={() => {
+        setError('')
+        if (currentReadError?.kind === 'temporary') setRunReadError(null)
+      }}><Icon name="close" size={16} /></button></div>}
       {notice && <div className="message notice-message" role="status" inert={modalPanelOpen}><Icon name="check" /><span>{notice}</span><button className="icon-button" aria-label="关闭提示" onClick={() => setNotice('')}><Icon name="close" size={16} /></button></div>}
       <div className="workspace-content">
         <main className={`conversation-main ${!selectedRun && view === 'tasks' ? 'is-new' : ''}`} inert={modalPanelOpen}>
@@ -386,7 +417,15 @@ export default function App() {
             <div className="composer-guidance" aria-live="polite">{!health && !loading ? <span className="warning-text">请先连接后端服务。<button className="text-button" onClick={() => void refresh()}>重新连接</button></span> : health && !health.sandbox.available ? <span className="warning-text">隔离环境尚未就绪。<button className="text-button" onClick={() => setEnvironmentOpen(true)}>查看原因</button></span> : !liveReady && !loading ? <span className="warning-text">请配置真实模型后再开始。</span> : <span>支持 Python 标准库项目；模型调用会使用平台额度。Ctrl + Enter 发送。</span>}</div>
             {!draft.trim() && <div className="suggestions" aria-label="试试这些需求">{examples.map(example => <button key={example.text} onClick={() => useExample(example)}><Icon name={example.icon} size={19} /><span>{example.text}</span><Icon name="chevron" size={14} /></button>)}</div>}
             <p className="home-footnote">代码先保存在独立副本中，你可以查看执行记录、测试结果并导出文件。</p>
-          </div> : !run ? <div className="thread-skeleton skeleton" aria-label="正在读取任务"><i /><i /><i /><p>正在读取任务记录…</p></div> : autonomousRun ? <AutonomousThread run={run} elapsed={elapsed} onPanel={setPanel} onNewTask={newTask} onRevise={reviseRequirement} onProject={typeof run.project_id === 'string' ? () => { setProjectDraft(''); openProject(run.project_id as string) } : undefined} /> : <div className="conversation-thread">
+          </div> : missingRun ? <section className="panel-empty" aria-labelledby="missing-run-title">
+            <Icon name="alert" size={25} />
+            <h2 id="missing-run-title">找不到任务</h2>
+            <p>当前工作区没有此链接对应的任务记录。</p>
+            <div className="result-actions">
+              <button className="primary-button" onClick={openHistorySearch}>选择历史任务</button>
+              <button className="secondary-button" onClick={newTask}>开始新任务</button>
+            </div>
+          </section> : !run ? <div className="thread-skeleton skeleton" aria-label="正在读取任务"><i /><i /><i /><p>正在读取任务记录…</p></div> : autonomousRun ? <AutonomousThread run={run} elapsed={elapsed} onPanel={setPanel} onNewTask={newTask} onRevise={reviseRequirement} onProject={typeof run.project_id === 'string' ? () => { setProjectDraft(''); openProject(run.project_id as string) } : undefined} /> : <div className="conversation-thread">
             <div className="thread-topline"><span>{timestamp(run.created_at)}</span><span className={`run-mode ${run.mode}`}>{run.mode === 'mock' ? '模拟演示 · 固定输出' : '真实模型'}{run.fault_injection === true ? ' · 预设缺陷' : ''}</span></div>
             <article className="user-message"><span className="sr-only">你的需求</span><p>{userPreview}</p>{userPreview !== userMessage && <details><summary>查看完整需求</summary><pre>{userMessage}</pre></details>}</article>
             <article className="assistant-message"><div className="assistant-heading"><span className="assistant-mark"><Icon name="forge" size={21} /></span><strong>AgentForge</strong><span>{run.mode === 'mock' ? '模拟执行记录' : '协作执行记录'}</span></div>

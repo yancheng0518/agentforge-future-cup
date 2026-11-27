@@ -1,12 +1,33 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { acceptanceScope, buildDynamicRequest, currentVerification, displayStatus, dynamicProgress, dynamicResult, dynamicTitle, executionReviews, generatedAcceptance, hasCandidateProject, isAutonomous, isWebRun, mergeHistory, needsReview, normalizeAutonomous, runEndpoint, verificationLabel } from '../src/autonomous.ts'
+import { acceptanceScope, buildDynamicRequest, completionGateLabel, currentVerification, displayStatus, dynamicProgress, dynamicResult, dynamicTitle, executionReviews, generatedAcceptance, hasCandidateProject, isAutonomous, isAutonomousNetworkFailure, isWebRun, mergeHistory, needsReview, normalizeAutonomous, publicationLabel, recordedVerifications, runEndpoint, verificationLabel } from '../src/autonomous.ts'
 import type { DynamicRecord, DynamicVerification } from '../src/autonomous.ts'
 import type { Run } from '../src/types.ts'
 
 const record = (changes: Partial<DynamicRecord> = {}): DynamicRecord => ({ id: 'shared', engine: 'model-directed-v1', requirement: '创建物流计价工具，按重量计价', status: 'running', mode: 'live', created_at: '2026-11-08T10:00:00Z', task_graph: [], controller_decisions: [], verifications: [], ...changes })
 const verification = (changes: Partial<DynamicVerification> = {}): DynamicVerification => ({ index: 1, timestamp: '2026-11-08T10:01:00Z', status: 'passed', isolated: true, exit_code: 0, test_count: 7, candidate_hash: 'hash-1', candidate_origin: 'model', classification: 'natural_candidate', ...changes })
 const normalized = (changes: Partial<DynamicRecord> = {}) => normalizeAutonomous(record(changes))
+
+test('the verification pane keeps both paired roles and preserves a legacy item', () => {
+  const legacy = verification({ index: 1 })
+  const ai = verification({ index: 2, sequence: 2, verification_role: 'ai_frozen', receipt_id: 'ai-result' })
+  const maintainer = verification({ index: 2, sequence: 2, verification_role: 'maintainer', receipt_id: 'maintainer-result', status: 'failed' })
+  const value = normalized({ verifications: [legacy, ai] })
+  value.events = [ai, maintainer].map((data, id) => ({ id, type: 'verification', timestamp: data.timestamp, data, message: '' }))
+  assert.deepEqual(recordedVerifications(value).map(({ index, verification_role, receipt_id, status }) => [index, verification_role, receipt_id, status]), [
+    [1, undefined, undefined, 'passed'], [2, 'ai_frozen', 'ai-result', 'passed'], [2, 'maintainer', 'maintainer-result', 'failed'],
+  ])
+  assert.equal(verificationLabel(maintainer), '维护者独立验收')
+})
+
+test('outcomes distinguish disagreement, unconfirmed publication and saved version', () => {
+  assert.equal(completionGateLabel({ disagreement: true, reason: 'business_assertion' }), '两套验收结果不一致')
+  assert.equal(completionGateLabel({ reason: 'semantic_review_missing' }), '等待交付质量检查')
+  assert.equal(publicationLabel({ status: 'not_saved', completion_unknown: true }), '版本保存未确认')
+  assert.equal(publicationLabel({ status: 'saved', number: 3 }), '已保存版本 3')
+  assert.equal(publicationLabel({}), undefined)
+  assert.equal(dynamicResult(normalized({ status: 'succeeded', publication: { status: 'not_saved' } })).tone, 'warning')
+})
 
 test('unrestricted requirement is posted verbatim without legacy task or role routing', () => {
   const value = buildDynamicRequest('  实现天气文件解析，支持 Unicode 和重复记录  ')
@@ -55,6 +76,26 @@ test('model summary alone cannot turn an unsuccessful run into success', () => {
   const run = normalized({ status: 'failed', summary: '所有测试通过了' })
   assert.equal(currentVerification(run), null)
   assert.equal(dynamicResult(run).tone, 'warning')
+})
+
+test('historical model network failure presents a completed run and keeps the original evidence', () => {
+  const summary = '模型网络请求失败或超时；可稍后恢复。'
+  const run = normalized({ status: 'failed', summary })
+  assert.equal(isAutonomousNetworkFailure(run), true)
+  assert.equal(displayStatus(run), 'failed')
+  assert.equal(dynamicProgress(run), '执行失败')
+  assert.equal(dynamicResult(run).title, '模型网络请求失败或超时，本次运行已结束')
+  assert.equal(run.summary, summary)
+})
+
+test('network failure handling is limited to the recorded dynamic transport error', () => {
+  const summary = '模型网络请求失败或超时；可稍后恢复。'
+  for (const status of ['running', 'blocked', 'needs_human']) {
+    assert.equal(isAutonomousNetworkFailure(normalized({ status, summary })), false)
+  }
+  assert.equal(isAutonomousNetworkFailure(normalized({ engine: 'legacy', status: 'failed', summary })), false)
+  assert.equal(isAutonomousNetworkFailure(normalized({ status: 'failed', summary: '模型输出格式不符合要求' })), false)
+  assert.equal(isAutonomousNetworkFailure(normalized({ status: 'failed', summary: '模型 HTTP 429；请求限流' })), false)
 })
 
 test('host finishing phase shows checks in progress without granting completion', () => {

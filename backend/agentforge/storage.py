@@ -89,10 +89,14 @@ class Store:
             return [json.loads(r[0]) for r in rows]
 
     def event(self, run_id, type, message, node_id=None, data=None):
-        event = dict(timestamp=now(), type=type, node_id=node_id, message=message, data=data or {})
         with self.connect() as db:
-            cursor = db.execute("INSERT INTO events(run_id,body) VALUES(?,?)", (run_id, encode(event)))
-            event["id"] = cursor.lastrowid
+            return self._insert_event(db, run_id, type, message, node_id, data)
+
+    @staticmethod
+    def _insert_event(db, run_id, type, message, node_id=None, data=None):
+        event = dict(timestamp=now(), type=type, node_id=node_id, message=message, data=data or {})
+        cursor = db.execute("INSERT INTO events(run_id,body) VALUES(?,?)", (run_id, encode(event)))
+        event["id"] = cursor.lastrowid
         return event
 
     def events(self, run_id):
@@ -106,6 +110,26 @@ class Store:
     def steps(self, run_id):
         with self.connect() as db:
             return [json.loads(r[0]) for r in db.execute("SELECT body FROM steps WHERE run_id=? ORDER BY rowid", (run_id,))]
+
+    def commit_run_evidence(self, run_id, plan):
+        """Read current evidence and apply the planned changes in one transaction."""
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT body FROM runs WHERE id=?", (run_id,)).fetchone()
+            if row is None:
+                return
+            run = json.loads(row[0])
+            steps = [json.loads(row[0]) for row in db.execute("SELECT body FROM steps WHERE run_id=?", (run_id,))]
+            events = [json.loads(row[0]) for row in db.execute(
+                "SELECT body FROM events WHERE run_id=? ORDER BY id", (run_id,))]
+            fields, updated_steps, appended_events = plan(run, steps, events)
+            if fields:
+                run.update(fields, updated_at=now())
+                db.execute("UPDATE runs SET body=? WHERE id=?", (encode(run), run_id))
+            for step in updated_steps:
+                db.execute("INSERT OR REPLACE INTO steps VALUES(?,?,?)", (run_id, step["id"], encode(step)))
+            for event in appended_events:
+                self._insert_event(db, run_id, **event)
 
     def snapshot(self, run_id, node_id, context):
         body = dict(timestamp=now(), node_id=node_id, context=context)

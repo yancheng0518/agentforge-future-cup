@@ -4,7 +4,6 @@ export interface Agent {
 }
 export interface WorkflowNode { id: string; label: string; capability?: string; depends_on?: string[]; kind?: string; children?: WorkflowNode[]; conditional?: boolean }
 export interface Workflow { id: string; name: string; description: string; nodes: WorkflowNode[] }
-export interface ProjectFile { path: string; content: string }
 export interface TaskDefinition {
   id: string; name: string; requirement: string; expected_tests: number;
   version?: number; provenance?: string;

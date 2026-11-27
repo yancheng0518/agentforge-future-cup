@@ -1,0 +1,357 @@
+{
+  "tasks": [
+    {
+      "id": "AF-R0-C",
+      "title": "初赛源码与七文件清理基线",
+      "owner": "finals-developer",
+      "reviewer": "finals-lead",
+      "depends_on": [],
+      "write_paths": ["docs/finals-workspace-cleanup-20261127.md"],
+      "acceptance": [
+        "记录初赛源码标签 v1.4-submission-20261114 及工作树基线 4f83e05，确认七文件清理限于无引用声明。",
+        "复核七文件清理后的后端、前端及生产构建凭证，初赛版本与历史证据可查。"
+      ],
+      "initial_evidence": [
+        "docs/finals-workspace-cleanup-20261127.md#源码精简与验证：七文件清理，872 项后端、278 项子测试、110 项前端与生产构建通过。",
+        "docs/finals-production-workflow.md#af-r0-基线与卫生：总负责人已复核此批源码清理。"
+      ]
+    },
+    {
+      "id": "AF-R0-F",
+      "title": "提交包、证据和工作目录基线",
+      "owner": "finals-release-editor",
+      "reviewer": "finals-lead",
+      "depends_on": [],
+      "write_paths": ["docs/finals-workspace-cleanup-20261127.md"],
+      "acceptance": [
+        "仅审核已记录的可重建文件清理及归档、保留正式初赛 ZIP 和素材原件，以及本地恢复路径和校验。",
+        "记录仍需由队长确认的官网初赛回执，任何二次清理或外部提交另行安排。"
+      ],
+      "initial_evidence": [
+        "docs/finals-workspace-cleanup-20261127.md：回收项、同盘迁出清单、保留项和恢复方式已记录。",
+        "docs/finals-execution-plan-20261127.md#2-冻结基线与范围：本地 ZIP 为 804 条目并有 SHA-256，官网初赛上传回执待队长核对。"
+      ]
+    },
+    {
+      "id": "AF-A1",
+      "title": "共享准入架构与恢复接口签字",
+      "owner": "finals-architect",
+      "reviewer": "finals-qa-lead",
+      "depends_on": ["AF-R0-C"],
+      "write_paths": ["docs/finals-architecture-proposal-20261127.md"],
+      "acceptance": [
+        "共享准入的两类三 POST、同键重查顺序、使用同代租约的生命周期、双库崩点和释放测试均有设计契约。",
+        "由独立 QA 复核第 2 节并允许 AF-D1 进入实现，契约复核和产品修复状态分别记录。"
+      ],
+      "initial_evidence": [
+        "docs/finals-production-workflow.md#af-a1-架构优化与接口冻结：明确共享准入契约已过独立 QA 设计复核。",
+        "docs/finals-architecture-proposal-20261127.md#2-共享准入与释放：第 2 修订，只作为 AF-D1 的架构门槛。"
+      ]
+    },
+    {
+      "id": "AF-T1",
+      "title": "验收矩阵与 A03 基线实测",
+      "owner": "finals-qa-lead",
+      "reviewer": "finals-lead",
+      "depends_on": ["AF-R0-C"],
+      "write_paths": ["docs/finals-qa-matrix-20261127.md"],
+      "acceptance": [
+        "矩阵包含 R01、A01 至 A04、D01 至 D03、V01 至 V03、F01 至 F02、H01、U01 至 U02、I01、C01 的入口、预期和证据形式。",
+        "独立临时 SQLite 和 ASGI 替身复现跨路由 201、201、201 与峰值 3，保留 A03 失败并等待修复复验。"
+      ],
+      "initial_evidence": [
+        "docs/finals-qa-matrix-20261127.md#a03-基线缺陷回执：已有复现脚本及基线三受理/峰值三，真实模型和 Docker 调用计数为零。",
+        "docs/finals-production-workflow.md#af-t1af-t2-独立软件测试：测试矩阵已交。本项只表示测试设计及失败复现有证据。"
+      ]
+    },
+    {
+      "id": "AF-V1",
+      "title": "双视口工作台视觉初审",
+      "owner": "finals-ux-reviewer",
+      "reviewer": "finals-lead",
+      "depends_on": ["AF-R0-C"],
+      "write_paths": ["docs/finals-ux-intake-20261127.md"],
+      "acceptance": [
+        "通过实际 Chrome 和历史样本审查桌面 1440×900 与窄屏 390×844，记下源入口、样本、现象、严重度与验收条件。"
+      ],
+      "initial_evidence": [
+        "docs/finals-ux-intake-20261127.md#返修工单：两项 P1 和三项 P2 已定位，预览试用及新决赛事件未纳入已验范围。"
+      ]
+    },
+    {
+      "id": "AF-V2",
+      "title": "404 终态与协作图模态焦点修复",
+      "owner": "finals-frontend-engineer",
+      "reviewer": "finals-ux-reviewer",
+      "depends_on": ["AF-V1"],
+      "write_paths": ["frontend/src/App.tsx", "frontend/src/api.ts", "frontend/tests/api.test.ts"],
+      "acceptance": [
+        "404 停止目标轮询并提供历史与新任务入口。临时网络错误恢复实测通过，保留现有运行中与待发布轮询条件。",
+        "协作图初始聚焦实际选中项，Enter 留在本图，Escape 归还打开入口焦点。受影响测试及生产构建通过。"
+      ],
+      "initial_evidence": [
+        "docs/finals-production-workflow.md#af-v1-至-af-v3-产品与视觉：AF-V2 两项 P1 已完成，前端 114 项及构建通过。",
+        "docs/finals-ux-intake-20261127.md#af-v3-独立返修复验：独立候选构建 index-BcVbvRXB.js 的 SHA-256 与两项修复的实测记录。"
+      ]
+    },
+    {
+      "id": "AF-V3",
+      "title": "同样本双视口复验两项 P1",
+      "owner": "finals-ux-reviewer",
+      "reviewer": "finals-lead",
+      "depends_on": ["AF-V2"],
+      "write_paths": ["docs/finals-ux-intake-20261127.md", ".agentforge/finals/visual-review-20261127"],
+      "acceptance": [
+        "基线和候选以同工作台入口、同数据及两个视口复验。404 目标在 11 秒内单次 GET，焦点、Enter、Tab 和 Escape 通过。",
+        "核对有效回放、暂时网络错误自动恢复、历史失败与项目版本，保留截图和日志。"
+      ],
+      "initial_evidence": [
+        "docs/finals-ux-intake-20261127.md#af-v3-独立返修复验：两视口 404 目标从三次降为一次、图焦点和回焦通过。",
+        ".agentforge/finals/visual-review-20261127：前后截图和脱敏日志；范围限两项 P1，P2 与实体手机仍待处理。"
+      ]
+    },
+    {
+      "id": "AF-D1",
+      "title": "修复主入口跨路由超发并统一准入释放",
+      "owner": "finals-developer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": ["AF-A1", "AF-T1"],
+      "write_paths": [
+        "backend/agentforge/app.py",
+        "backend/agentforge/autonomous.py",
+        "backend/agentforge/autonomous_api.py",
+        "backend/agentforge/projects_api.py",
+        "backend/agentforge/projects.py",
+        "backend/agentforge/autonomous_admission.py",
+        "tests/test_autonomous_api.py",
+        "tests/test_autonomous_engine.py",
+        "tests/test_projects_api.py",
+        "tests/test_web_api.py",
+        "tests/test_finals_admission.py",
+        ".agentforge/finals/admission"
+      ],
+      "priority": 0,
+      "acceptance": [
+        "按架构第 2 节和 A01–A04 实施。先重放同项目幂等键，执行异步预检后回锁重查，预检失败竞态也覆盖。",
+        "原 A03 屏障复测两次 201、一次 429，峰值不超过 2。覆盖两类三 POST 的组合、满载重放、同项目 409 和无新记录的超额拒绝。旧模板原限额和 CLI 直接执行回归通过。",
+        "用独立测试库核对双库崩点、首步前取消、重复取消、超时、发布异常、同代租约释放和重启恢复。无重复模型请求、重复版本、存活任务和悬挂占位，未知用量如实保留。",
+        "交付原失败与修复后 ASGI 流量、请求意图/运行库证据及架构差异说明，由独立 QA 复跑后解锁接入 D2。"
+      ]
+    },
+    {
+      "id": "AF-A2",
+      "title": "调度与双套件发布契约独立签字",
+      "owner": "finals-architect",
+      "reviewer": "finals-qa-lead",
+      "depends_on": ["AF-A1", "AF-T1"],
+      "write_paths": ["docs/finals-architecture-proposal-20261127.md", "docs/finals-architecture-signoff-20261127.md"],
+      "priority": 1,
+      "acceptance": [
+        "逐项复核第 3–5 节。签字覆盖排序和原子占用、双套件正确性、统一完成/收尾/发布判断、维护者私存边界、旧记录兼容、关键失败路径。",
+        "区分已审核的设计与待实测的产品功能。记录 D2、D3 接口放行或阻断理由和对应 QA 用例，生成可定位签字回执。"
+      ]
+    },
+    {
+      "id": "AF-D2-G",
+      "title": "固定 DAG 无模型灰盒与对照样例",
+      "owner": "finals-developer",
+      "reviewer": "finals-architect",
+      "depends_on": ["AF-A1", "AF-T1"],
+      "write_paths": [
+        "benchmarks/autonomous/finals_dag_cases.json",
+        "scripts/probe_finals_dag.py",
+        "docs/finals-dag-graybox-20261127.md"
+      ],
+      "priority": 1,
+      "acceptance": [
+        "冻结旧图序 B、A、A2、A3、依赖 A→A2→A3 和 max_parallel=1。基线先 B，拟定策略可计算出 A 得 4、B 得 0。覆盖等待老化、稳定平局、写集冲突和两个合格 Profile 的占用差。",
+        "仅运行固定输入和时长替身，记录调度快照和期望。给 AF-D2 与 AF-T2 复用的 fixture，不改自主入口、引擎或正式历史，不把数值称为真实模型加速。"
+      ]
+    },
+    {
+      "id": "AF-V4-G",
+      "title": "改进窄屏回放触控与历史末帧文案",
+      "owner": "finals-frontend-engineer",
+      "reviewer": "finals-ux-reviewer",
+      "depends_on": ["AF-V3"],
+      "write_paths": [
+        "frontend/src/CollaborationGraphView.tsx",
+        "frontend/src/collaborationGraph.ts",
+        "frontend/src/collaborationGraph.css",
+        "frontend/src/App.tsx",
+        "frontend/src/styles.css",
+        "frontend/tests/collaborationGraph.test.ts",
+        ".agentforge/finals/visual-replay"
+      ],
+      "priority": 2,
+      "acceptance": [
+        "覆盖 AF-V1-03、AF-V1-04。在 390×844 下最小触控区域为 44×44 CSS px，布局无横向溢出，选中节点后可键盘到对应详情。",
+        "终态末帧用最新记录语义，正在执行仍能跟随实时。以历史 Flask 任务比对 52→51→52、视口、焦点归还、控制尺寸且无写请求，同数据前后截图与日志可查。"
+      ]
+    },
+    {
+      "id": "AF-V4-F",
+      "title": "历史网络失败的后续动作指引",
+      "owner": "finals-frontend-engineer",
+      "reviewer": "finals-ux-reviewer",
+      "depends_on": ["AF-V3"],
+      "write_paths": [
+        "frontend/src/AutonomousRun.tsx",
+        "frontend/src/autonomous.ts",
+        "frontend/tests/autonomous.test.ts",
+        ".agentforge/finals/visual-failed-history"
+      ],
+      "priority": 2,
+      "acceptance": [
+        "覆盖 AF-V1-05，动态网络失败历史说明运行已经结束，并能查看原始原因、运行 ID 和补充需求后新建。动作不重新执行旧动态任务。",
+        "在桌面和 390×844 比对网络失败、格式失败、契约待人工及可恢复旧模板。保留视觉前后图、网络日志和受影响测试。"
+      ]
+    },
+    {
+      "id": "AF-D2",
+      "title": "当前主入口接入 DAG 排序和可追溯分派",
+      "owner": "finals-developer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": ["AF-D1", "AF-A2", "AF-D2-G"],
+      "write_paths": [
+        "backend/agentforge/autonomous.py",
+        "backend/agentforge/autonomous_model.py",
+        "backend/agentforge/autonomous_scheduler.py",
+        "tests/test_autonomous_engine.py",
+        "tests/test_autonomous_model.py",
+        "tests/test_finals_dag_policy.py",
+        ".agentforge/finals/dag"
+      ],
+      "priority": 0,
+      "acceptance": [
+        "现行 AutonomousEngine 通过正常入口接受有界优先级和能力，按签字公式在固定 DAG 先选 A，保留波次、实际开始结束、选择与拒绝原因。",
+        "按 D01–D03 验证环、失败依赖、稳定平局、老化、资格不符、低负载选择、大小写写集互斥、回执失败与取消释放。选派占用先于回执，Worker 启动晚于持久化回执。",
+        "现有模型和主机权限保持相同边界。旧项目、历史事件、D1 准入与发布原入口回归通过。"
+      ]
+    },
+    {
+      "id": "AF-D3",
+      "title": "独立双套件、Prompt 恢复与版本发布门控",
+      "owner": "finals-developer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": ["AF-D2", "AF-A2"],
+      "write_paths": [
+        "backend/agentforge/autonomous.py",
+        "backend/agentforge/autonomous_model.py",
+        "backend/agentforge/autonomous_sandbox.py",
+        "backend/agentforge/projects_api.py",
+        "backend/agentforge/projects.py",
+        "backend/agentforge/completion_gate.py",
+        "sandbox/autonomous",
+        "sandbox/web",
+        "tests/test_autonomous_verification_events.py",
+        "tests/test_autonomous_review_policy.py",
+        "tests/test_finals_verification.py",
+        ".agentforge/finals/verification"
+      ],
+      "priority": 0,
+      "acceptance": [
+        "维护者套件由宿主冻结，按独立角色、nonce、实际计数和候选/基线/环境指纹形成双回执。普通 finish、预算收尾、自结束和发布使用同一门控。",
+        "按 V01–V03 和 F01–F02 覆盖参考正例、已标明缺陷、两套件分歧、旧/坏/遗漏回执、撤销、候选变化、版本冲突、重放和人工停止。未经确认不推进项目版本。",
+        "版本化 Prompt 根据事实错误有界修正并复验。私密哨兵只出现在私存，模型上下文、通用日志、事件、API 和公开 ZIP 零泄露。保留正反控制和维护者回执验证入口。"
+      ]
+    },
+    {
+      "id": "AF-V5",
+      "title": "展示可查的调度理由与维护者验收回执",
+      "owner": "finals-frontend-engineer",
+      "reviewer": "finals-ux-reviewer",
+      "depends_on": ["AF-D3"],
+      "write_paths": [
+        "frontend/src/CollaborationGraphView.tsx",
+        "frontend/src/collaborationGraph.ts",
+        "frontend/src/collaborationGraph.css",
+        "frontend/src/AutonomousRun.tsx",
+        "frontend/src/autonomous.ts",
+        "frontend/src/ProjectWorkspace.tsx",
+        "frontend/src/types.ts",
+        "frontend/tests/collaborationGraph.test.ts",
+        "frontend/tests/autonomous.test.ts",
+        ".agentforge/finals/visual-new-evidence"
+      ],
+      "acceptance": [
+        "在真实响应或明确标注的新版 fixture 上可查看分派理由、验收角色与回执 ID、候选和最终发布状态。回放早于事件时不泄漏以后帧。历史缺字段时保留已有结论并显示可用信息。",
+        "覆盖桌面、390×844、失败和正常发布、历史与新事件。由原视觉验收岗以同样本复验并保留截图。与 P2 共享文件的任务等待单一写入租约。"
+      ]
+    },
+    {
+      "id": "AF-T2",
+      "title": "集成候选独立功能、复现与压力验收",
+      "owner": "finals-qa-lead",
+      "reviewer": "finals-lead",
+      "depends_on": ["AF-T1", "AF-D1", "AF-D2", "AF-D3", "AF-V5"],
+      "write_paths": ["docs/finals-qa-implementation-20261127.md", ".agentforge/finals/qa-integration"],
+      "priority": 0,
+      "acceptance": [
+        "按矩阵从真实工作台、API、宿主和 Docker 运行候选，可用替身收集边界证据并明标。初赛历史、首批两项 P1、主功能和干净目录复现通过，已实施的 P2 一并回访。",
+        "独立复验 A03 原失败和生命周期、DAG、权限/数据隔离、真实容器正反控制、回执与版本、私存导出、跨路由压力。P0/P1 未通过阻断后续正式采样。",
+        "隔离数据库，留候选哈希、原始环境与日志、测试状态、现有历史未污染核对，标明替身、真实容器和未测范围。"
+      ]
+    },
+    {
+      "id": "AF-E1",
+      "title": "正式三策略对照、消融和并发压力证据",
+      "owner": "finals-evaluation-engineer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": ["AF-T2"],
+      "write_paths": [
+        "docs/finals-evaluation-20261127.md",
+        "benchmarks/autonomous/finals_evaluation",
+        "scripts/evaluate_finals.py",
+        ".agentforge/finals/evaluation"
+      ],
+      "priority": 0,
+      "approval": "真实模型正式采样需队长确认服务、额度、计费、最大请求数和预注册条件。仅执行授权的批次，不自行购买额度。",
+      "acceptance": [
+        "冻结候选、任务、模型、资源上限、镜像和验收，按同一模型先完成 9 个成组槽位，按已批准的预注册条件执行第二轮及 Prompt 消融。",
+        "独立报告单 Agent、固定串行和动态主内核，区分功能/流程/发布成功、平台与供应商 429、预设与自然失败。保留发起、拒绝、失败和未执行槽位。",
+        "分别交付固定时长替身、候选真实 Docker、获准真实模型的压力证据。1/2/4/8 为提交档，最多 2 个并发受理。报告样本量、耗时、成功率、吞吐、已知与未知用量及可查原始索引。"
+      ]
+    },
+    {
+      "id": "AF-L1",
+      "title": "高校实训应用案例与换机复现凭证",
+      "owner": "finals-qa-lead",
+      "reviewer": "finals-lead",
+      "depends_on": ["AF-T2"],
+      "write_paths": ["docs/finals-practicum-evidence-20261127.md", ".agentforge/finals/practicum"],
+      "acceptance": [
+        "以冻结的 Flask 工作项看板完成或如实记录两轮实训工单、独立验收和版本回执。当地团队模拟可作为真实完成的模拟场景，已有试用授权和记录时附脱敏反馈。",
+        "从候选包解压在第二台 Windows 机器复现并保存环境、运行与回放证据。机器或试用不可用时明确记录实测范围、阻塞及现有重复运行路径。额外真实模型调用须处于 E1 批次的明确授权或另行批准。"
+      ]
+    },
+    {
+      "id": "AF-M1",
+      "title": "决赛材料、答辩和官方上传候选包",
+      "owner": "finals-release-editor",
+      "reviewer": "finals-lead",
+      "depends_on": ["AF-R0-F", "AF-T2", "AF-E1", "AF-L1"],
+      "write_paths": ["submission/finals", "docs/finals-release-receipt-20261127.md", ".agentforge/finals/package-checks"],
+      "priority": 1,
+      "acceptance": [
+        "用相同证据索引核对 PPT、文档、视频均涵盖研究价值、调度与验证、循环、性能和落地。保留白皮书、技术方案、源码、依赖和复现资料。",
+        "每个关键数字回查到已审核槽位、运行 ID 或试用凭证。初赛结果和本批实验清楚区分，未验证、超额和未开始状态按实呈现。",
+        "同名唯一顶层和 ZIP 校验通过。干净目录打开评审入口与历史回放，公开内容无私存验收、密钥、数据库和身份信息。必要证明依法随官方包单独管理。"
+      ]
+    },
+    {
+      "id": "AF-S1",
+      "title": "核对官网截止与决赛包提交回执",
+      "owner": "finals-lead",
+      "reviewer": "finals-release-editor",
+      "depends_on": ["AF-M1"],
+      "write_paths": [".agentforge/finals/official-submission"],
+      "priority": 1,
+      "approval": "只有在已授权的队长确认官网账号、正式包 SHA-256、截止时刻并明确批准上传后执行官方提交。",
+      "acceptance": [
+        "检查登录后的队伍/阶段、文件字段和截止时刻。上传授权对应的单一版本，保全回执、状态与时间。",
+        "核对下载件 SHA-256 与发布候选一致。若官方回执未取得则保留待核对状态，不向外报告已提交。"
+      ]
+    }
+  ]
+}

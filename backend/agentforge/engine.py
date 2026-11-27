@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 from copy import deepcopy
-from pathlib import Path
 from uuid import uuid4
 
 from .definitions import WORKFLOWS

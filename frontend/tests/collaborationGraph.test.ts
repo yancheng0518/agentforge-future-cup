@@ -22,6 +22,50 @@ const verification = (index: number, status: 'passed' | 'failed', extra = {}) =>
   candidate_hash: `hash-${index}`, candidate_origin: 'model', classification: 'natural_candidate',
   isolated: true, container_invoked: true, exit_code: status === 'passed' ? 0 : 1, ...extra })
 
+test('scheduled decisions, paired receipts and publication appear only after their observed events', () => {
+  const ai = verification(1, 'passed', { sequence: 1, verification_role: 'ai_frozen', receipt_id: 'receipt-ai' })
+  const maintainer = verification(1, 'failed', { sequence: 1, verification_role: 'maintainer', receipt_id: 'receipt-maintainer' })
+  const saved = { status: 'saved', number: 2, receipt_ids: { maintainer: 'receipt-maintainer' } }
+  const unconfirmed = { status: 'not_saved', completion_unknown: true }
+  const value = run([event(0, 'admission_acquired'), event(1, 'created'), event(2, 'plan_revision', { added: [task('A'), task('B')] }),
+    event(3, 'dispatch', { wave: 1, strategy_version: 'policy@1', tasks: [{ id: 'A' }], decisions: [
+      { task_id: 'A', score: 4, outcome: 'selected', selected_profile_id: 'backend' },
+      { task_id: 'B', score: 0, outcome: 'deferred', reason: 'wave_limit' },
+    ] }), event(4, 'verification_started', { index: 1 }), event(5, 'verification', ai),
+    event(6, 'verification', maintainer), event(7, 'verification_interrupted', { index: 1, reason: 'exception' }),
+    event(8, 'completion_gate', { disagreement: true, candidate_sha256: 'candidate-from-gate' }),
+    event(9, 'project_revision', saved), event(10, 'terminal', { publication: saved, status: 'succeeded' }),
+    event(11, 'project_revision_recovery', unconfirmed)], { status: 'succeeded', publication: unconfirmed, verifications: [ai, maintainer] })
+  assert.deepEqual(at(value, 0).visibleEvents.map(item => item.type), ['admission_acquired'])
+  assert.equal(at(value, 0).nodes[0].details.requirement, undefined)
+  assert.equal(at(value, 2).nodes[0].details.scheduling, undefined)
+  const waiting = at(value, 3).nodes.find(node => node.id === 'task:B')?.details.scheduling as { decisions: { reason?: string }[] }
+  assert.equal(waiting.decisions[0].reason, 'wave_limit')
+  const aiOnly = at(value, 5)
+  assert.equal(aiOnly.nodes.filter(node => node.kind === 'tool').length, 1)
+  assert.equal(aiOnly.nodes[0].details.maintainerReceiptObserved, undefined)
+  assert.doesNotMatch(JSON.stringify(aiOnly), /receipt-maintainer|candidate-from-gate|"publication"/)
+  const both = at(value, 7)
+  assert.deepEqual(both.nodes.filter(node => node.kind === 'tool').map(node => [node.details.verification_role, node.details.receipt_id, node.status]),
+    [['ai_frozen', 'receipt-ai', 'passed'], ['maintainer', 'receipt-maintainer', 'failed']])
+  assert.equal(both.nodes[0].details.maintainerReceiptObserved, true)
+  assert.equal(both.nodes[0].details.completionGate, undefined)
+  assert.equal(at(value, 8).nodes[0].details.publication, undefined)
+  assert.deepEqual(at(value, 9).nodes[0].details.publication, saved)
+  assert.deepEqual(at(value, 10).nodes[0].details.publication, saved)
+  assert.deepEqual(at(value, 11).nodes[0].details.publication, unconfirmed)
+})
+
+test('schedule-only and legacy dispatch events do not invent a running task or new evidence', () => {
+  const value = run([event(1, 'created'), event(2, 'plan_revision', { added: [task('A')] }),
+    event(3, 'schedule_decision', { decisions: [{ task_id: 'A', reason: 'profile_mismatch', outcome: 'deferred' }, { task_id: 'unknown' }] }),
+    event(4, 'dispatch', { tasks: [task('A')] })])
+  assert.equal(at(value, 2).nodes[0].details.scheduling, undefined)
+  assert.equal(at(value, 3).nodes.find(node => node.id === 'task:A')?.status, 'pending')
+  assert.equal(at(value, 3).nodes.find(node => node.id === 'task:unknown'), undefined)
+  assert.equal(at(value, 4).nodes.find(node => node.id === 'task:A')?.status, 'running')
+})
+
 test('direct edit intent is not applied output; only main_edit records actual changed source', () => {
   const value = run([event(1, 'created'), event(2, 'controller_decision', { index: 1, action: 'edit', summary: 'Proposed change', files: { 'main.py': 'proposed' } }),
     event(3, 'main_edit', { changed_paths: ['main.py'], before_sha256: 'before', after_sha256: 'AFTER_ACTUAL', patch: { observed: true } })])
@@ -110,6 +154,7 @@ test('numeric event ids determine stable ordering; duplicates do not replay twic
 test('conflicting duplicate ids and missing lifecycle evidence become a labelled read-only snapshot', () => {
   for (const value of [run([event(1, 'created'), event(1, 'created', { different: true })]),
     run([event(2, 'dispatch', { tasks: [task('alpha')] })]),
+    run([event(1, 'admission_acquired'), event(2, 'dispatch', { tasks: [task('alpha')] })]),
     run([event(1, 'created')], { status: 'succeeded' })]) {
     const replay = buildReplay(value)
     assert.equal(replay.limited, true); assert.equal(replay.frames.length, 1)

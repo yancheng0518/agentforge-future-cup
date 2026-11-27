@@ -138,6 +138,15 @@ def _verification(value, files, acceptance):
             or test.get("candidate_sha256") != fingerprint or test.get("acceptance_sha256") != _digest(acceptance)
             or review.get("passed") is not True or review.get("candidate_hash") != fingerprint):
         raise ProjectValidationError("当前候选源码、独立测试和通过审查的哈希必须一致。")
+    if "verification_receipts" in value:
+        receipts = value["verification_receipts"]
+        sequence = value.get("verification_sequence")
+        if (not isinstance(receipts, dict) or set(receipts) != {"ai_frozen", "maintainer"}
+                or any(not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}", identity)
+                       for identity in receipts.values())
+                or len(set(receipts.values())) != 2 or type(sequence) is not int or sequence <= 0
+                or test.get("receipt_id") != receipts["ai_frozen"] or test.get("sequence") != sequence):
+            raise ProjectValidationError("双套件发布证据与当前验收序次不一致。")
     return value
 
 
@@ -164,6 +173,8 @@ class ProjectStore:
                 CREATE TABLE IF NOT EXISTS application_states(
                     project_id TEXT PRIMARY KEY REFERENCES projects(id), body TEXT NOT NULL,
                     sha256 TEXT NOT NULL, version INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS required_maintainer_suites(
+                    project_id TEXT PRIMARY KEY REFERENCES projects(id));
                 CREATE INDEX IF NOT EXISTS revisions_project ON revisions(project_id, number);
                 CREATE INDEX IF NOT EXISTS knowledge_project ON knowledge_versions(project_id, id, version);
                 CREATE INDEX IF NOT EXISTS executions_project ON executions(project_id);
@@ -245,6 +256,23 @@ class ProjectStore:
         with self._connect() as db:
             row = db.execute("SELECT body FROM revisions WHERE project_id=? AND id=?", (project_id, revision_id)).fetchone()
             return json.loads(row[0]) if row else None
+
+    def revision_for_run(self, run_id):
+        _identifier(run_id)
+        with self._connect() as db:
+            row = db.execute("SELECT body FROM revisions WHERE run_id=?", (run_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def require_maintainer_suite(self, project_id):
+        _identifier(project_id)
+        with self._connect(write=True) as db:
+            self._require_project(db, project_id)
+            db.execute("INSERT OR IGNORE INTO required_maintainer_suites(project_id) VALUES(?)", (project_id,))
+
+    def maintainer_suite_required(self, project_id):
+        _identifier(project_id)
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM required_maintainer_suites WHERE project_id=?", (project_id,)).fetchone() is not None
 
     def promote(self, project_id, base_revision_id, run_id, files, acceptance, verification):
         for identifier in (project_id, base_revision_id, run_id):

@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+from tempfile import TemporaryDirectory
 import time
 import uuid
 
@@ -25,10 +27,28 @@ RUNNER_FILES = ("runner.py", "bridge.py", "worker.py")
 WEB_RUNNER_FILES = ("runner.py", "web_bridge.py", "serve.py")
 WEB_SUFFIXES = {".html", ".css", ".js", ".json"}
 RESERVED_ASSETS = {"package.json", "package-lock.json", "npm-shrinkwrap.json", "pipfile.lock"}
+VALIDATION_OWNER_LABEL = "com.agentforge.autonomous-validation"
+VALIDATION_CLEANUP_TIMEOUT = 5
 
 
 class SandboxIntegrityError(RuntimeErrorSafe):
     """Candidate state could not be restored; this run must stop permanently."""
+
+
+class SandboxApplyEvidenceError(SandboxIntegrityError):
+    """Source writes finished but their application receipt did not complete."""
+
+    def __init__(self, patch_application):
+        super().__init__("候选源文件已写入，应用凭证未获确认；停止本次运行。")
+        self.patch_application = patch_application
+
+
+class VerificationCancelled(asyncio.CancelledError):
+    def __init__(self, result, *, receipt_id=None):
+        super().__init__("Validation cancelled")
+        self.cleanup = result.get("cleanup")
+        self.result_record = result.get("result_record")
+        self.receipt_id = receipt_id
 
 
 def _json(value):
@@ -37,6 +57,11 @@ def _json(value):
 
 def _digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _changed_file_digests(before, after, write_paths):
+    return [{"path": path, "sha256": _digest(after[path])} for path in sorted(write_paths)
+            if path in after and after[path] != before.get(path)]
 
 
 def _path(value):
@@ -106,6 +131,73 @@ class AutonomousSandbox:
 
     def __init__(self, runtime):
         self.runtime = runtime
+
+    def _ownership_filter(self):
+        scope = _digest(os.path.normcase(str(self.runtime.data_dir.resolve())))
+        return f"{VALIDATION_OWNER_LABEL}={scope}"
+
+    async def _cleanup_command(self, *args):
+        try:
+            return await self.runtime._command(self.runtime._docker_command(*args),
+                                               timeout=VALIDATION_CLEANUP_TIMEOUT)
+        except (OSError, RuntimeErrorSafe):
+            return None
+
+    async def _owned_validation_containers(self, name=None):
+        filters = ["--filter", "label=" + self._ownership_filter()]
+        if name:
+            filters += ["--filter", f"name=^/{name}$"]
+        response = await self._cleanup_command("container", "ls", "--all", "--no-trunc", "--quiet", *filters)
+        if response is None or response[0] != 0:
+            return None
+        identities = response[1].split()
+        if len(identities) > 128 or any(not re.fullmatch(r"[0-9a-f]{64}", item) for item in identities):
+            return None
+        return identities
+
+    async def _cleanup_validation_containers(self, name=None):
+        identities = await self._owned_validation_containers(name)
+        if identities is None:
+            return {"status": "unknown", "reason": "enumeration_unconfirmed"}
+        if not identities:
+            return {"status": "confirmed_absent", "observed_before": 0, "observed_after": 0}
+
+        removal = await self._cleanup_command("rm", "-f", *identities)
+        checked = await self._owned_validation_containers(name)
+        outcome = {"observed_before": len(identities),
+                   "removal_confirmed": removal is not None and removal[0] == 0}
+        if checked is None:
+            return {**outcome, "status": "unknown", "reason": "recheck_unconfirmed"}
+        if checked:
+            return {**outcome, "status": "unknown", "reason": "owned_containers_remaining",
+                    "observed_after": len(checked)}
+        return {**outcome, "status": "confirmed_absent", "observed_after": 0}
+
+    async def reconcile_validation_containers(self, phase):
+        """Sweep only after all work stops or before an application takes work."""
+        base = self.runtime.data_dir
+        evidence = base / "validation-cleanup"
+        marker = evidence / "launched"
+        if not marker.exists():
+            return
+        self._check(marker, base)
+        result = await self._cleanup_validation_containers()
+        latest = evidence / f"{phase}.json"
+        if latest.exists():
+            previous = _json(json.loads(self._read_text(latest, base)))
+            # Older installs only had the latest file. Archive that receipt
+            # before it can be replaced, including after an interrupted upgrade.
+            self._archive_cleanup_receipt(latest, previous, base)
+        record = _json({"phase": phase, "at_unix_ns": time.time_ns(),
+                        "receipt_id": uuid.uuid4().hex, **result})
+        self._archive_cleanup_receipt(latest, record, base)
+        self._write(latest, record, base)
+        return result
+
+    def _archive_cleanup_receipt(self, latest, payload, base):
+        archived = latest.with_name(f"{latest.stem}-receipt-{_digest(payload)}.json")
+        if not archived.exists():
+            self._write(archived, payload, base)
 
     def _base(self, run_id):
         base = self.runtime._run_dir(run_id)
@@ -210,8 +302,36 @@ class AutonomousSandbox:
     async def fingerprint(self, run_id):
         return _digest(_json(await self.read(run_id)))
 
-    async def _snapshot(self, run_id, action, extra=None):
-        sources = await self.read(run_id)
+    async def _validation_image(self, manifest, frozen_image=None, *, timeout=15):
+        web = manifest.get("web")
+        selected = frozen_image or (web["image_id"] if web is not None else self.runtime.settings["image"])
+        if web is not None and selected != web["image_id"]:
+            raise RuntimeErrorSafe("Web 依赖镜像 ID 与冻结配置不符；未执行候选代码。")
+        code, image_id, _ = await self.runtime._command(
+            self.runtime._docker_command("image", "inspect", "--format", "{{.Id}}", selected), timeout=timeout)
+        image_id = image_id.strip()
+        if code or not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+            raise RuntimeErrorSafe("无法冻结 Docker 镜像 ID；未执行候选代码。")
+        if (frozen_image or web is not None) and image_id != selected:
+            raise RuntimeErrorSafe("Docker 镜像 ID 与冻结验收环境不符；未执行候选代码。")
+        return image_id
+
+    async def validation_identity(self, run_id, frozen_image=None):
+        """Recheck the current candidate and all reusable verification inputs."""
+        manifest = self._manifest(run_id)
+        image = await self._validation_image(manifest, frozen_image)
+        identity = {"candidate_sha256": await self.fingerprint(run_id),
+                    "suite_sha256": manifest["acceptance_sha256"],
+                    "runner_sha256": _digest(_json(manifest["runner_sha256"])),
+                    "image": image, "verification_kind": "python"}
+        if web := manifest.get("web"):
+            identity.update(verification_kind="http", web_runtime_sha256=manifest["web_runtime_sha256"],
+                            dependency_id=web["dependency_id"], lock_sha256=web["lock_sha256"])
+        return identity
+
+    async def _snapshot(self, run_id, action, extra=None, *, sources=None):
+        if sources is None:
+            sources = await self.read(run_id)
         record = {"action": action, "candidate_sha256": _digest(_json(sources)), "files": sources, **(extra or {})}
         base = self._base(run_id)
         name = f"{time.time_ns()}-{action}-{uuid.uuid4().hex[:8]}.json"
@@ -234,7 +354,7 @@ class AutonomousSandbox:
         try:
             for path, content in files.items():
                 self._write(base / "candidate" / path, content, base)
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
             restored = True
             for path in files:
                 try:
@@ -248,48 +368,126 @@ class AutonomousSandbox:
                     restored = False
             try:
                 await self._snapshot(run_id, "apply-failed", {"rollback_completed": restored, "before_snapshot": before_record["snapshot"]})
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 restored = False
+            if restored and isinstance(exc, asyncio.CancelledError):
+                raise
             reason = "已恢复修改前候选。" if restored else "回滚未获确认；该运行必须停止并保留现场。"
             error_type = RuntimeErrorSafe if restored else SandboxIntegrityError
             raise error_type("子任务多文件写入失败；" + reason) from None
-        return await self._snapshot(run_id, "applied", {"changed_paths": sorted(path for path in files if files[path] != before.get(path)),
-                                                       "before_sha256": _digest(_json(before))})
-
-    async def test(self, run_id):
-        started = time.monotonic()
-        manifest = self._manifest(run_id)
-        snapshot = await self._snapshot(run_id, "validation-start")
-        result = {"status": "blocked", "exit_code": None, "isolated": False, "stdout": "", "stderr": "", "test_count": 0,
-                  "candidate_sha256": snapshot["candidate_sha256"], "hash": snapshot["candidate_sha256"],
-                  "acceptance_sha256": manifest["acceptance_sha256"], "runner_sha256": manifest["runner_sha256"],
-                  "image": None, "container_invoked": False, "reason": "", "snapshot": snapshot["snapshot"]}
-        web = manifest.get("web")
-        if web is not None:
-            result.update(web_runtime_sha256=manifest["web_runtime_sha256"], dependency_id=web["dependency_id"],
-                          lock_sha256=web["lock_sha256"], entrypoint=web["entrypoint"], verification_kind="http")
-        health = await self.runtime.health()
-        if not health["sandbox"]["available"]:
-            result["reason"] = health["sandbox"]["reason"]
-            await self._save_result(run_id, result, started)
-            return result
-        base = self._base(run_id)
-        name, nonce = "agentforge-auto-" + uuid.uuid4().hex[:16], uuid.uuid4().hex
+        before_sha256 = before_record["candidate_sha256"]
+        after = None
         try:
-            selected_image = web["image_id"] if web is not None else self.runtime.settings["image"]
-            code, image_id, error = await self.runtime._command(self.runtime._docker_command("image", "inspect", "--format", "{{.Id}}", selected_image), timeout=15)
-            image_id = image_id.strip()
-            if code or not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
-                raise RuntimeErrorSafe("无法冻结 Docker 镜像 ID；未执行候选代码。")
-            if web is not None and image_id != selected_image:
-                raise RuntimeErrorSafe("Web 依赖镜像 ID 与冻结配置不符；未执行候选代码。")
+            after = await self.read(run_id)
+            changed_files = _changed_file_digests(before, after, files)
+            applied = await self._snapshot(run_id, "applied", {"changed_paths": [item["path"] for item in changed_files],
+                                                               "before_sha256": before_sha256}, sources=after)
+            return {**applied, "before_sha256": before_sha256, "changed_files": changed_files}
+        except (Exception, asyncio.CancelledError):
+            if after == before or (after is None and not files):
+                raise
+            # Each source write returned normally. When rereading fails, record those writes
+            # without claiming an observed fingerprint for the whole candidate.
+            observed = files if after is None else after
+            patch = {"state": "applied_evidence_unconfirmed", "before_candidate_sha256": before_sha256,
+                     "candidate_sha256": _digest(_json(after)) if after is not None else None,
+                     "files": _changed_file_digests(before, observed, files)}
+            raise SandboxApplyEvidenceError(patch) from None
+
+    def _stage_verification(self, stage, base, manifest, sources, suite_directory, result):
+        """Mount only the bytes hashed for this execution, apart from the live workspace."""
+        candidate, trusted, runner = (stage / name for name in ("candidate", "trusted", "runner"))
+        for directory in (candidate, trusted, runner):
+            directory.mkdir(mode=0o755)
+        for name, content in sources.items():
+            target = candidate / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8", newline="")
+        private_suite = Path(suite_directory) if suite_directory is not None else base / "trusted"
+        suite_file = private_suite / "test_acceptance.py"
+        self._check(suite_file, private_suite)
+        with suite_file.open("rb") as stream:
+            suite = stream.read(MAX_FILE_BYTES + 1)
+        if not suite or len(suite) > MAX_FILE_BYTES:
+            raise RuntimeErrorSafe("冻结套件大小无效。")
+        (trusted / "test_acceptance.py").write_bytes(suite)
+        result.update(acceptance_sha256=hashlib.sha256(suite).hexdigest(),
+                      suite_sha256=hashlib.sha256(suite).hexdigest(),
+                      runner_sha256=_digest(_json(manifest["runner_sha256"])))
+        for name, expected in manifest["runner_sha256"].items():
+            source = self._read_text(base / "runner" / name, base)
+            if _digest(source) != expected:
+                raise RuntimeErrorSafe("验证准备时发现冻结运行器改变。")
+            (runner / name).write_text(source, encoding="utf-8", newline="")
+        suite_mount = ((trusted, "/trusted") if suite_directory is None else
+                       (trusted / "test_acceptance.py", "/root/.agentforge-private-suite.py"))
+        return ((candidate, "/candidate"), suite_mount, (runner, "/runner"))
+
+    async def test(self, run_id, *, verification_role=None, suite_directory=None, frozen_image=None,
+                   nonce=None, command_timeout=40, save_private=None):
+        started = time.monotonic()
+        paired = verification_role is not None
+        if paired:
+            if (verification_role not in ("ai_frozen", "maintainer")
+                    or (verification_role == "maintainer") != (suite_directory is not None)
+                    or not re.fullmatch(r"sha256:[a-f0-9]{64}", frozen_image or "")
+                    or not re.fullmatch(r"[a-f0-9]{32}", nonce or "")
+                    or type(command_timeout) not in (int, float) or not math.isfinite(command_timeout)
+                    or command_timeout <= 0 or not callable(save_private)):
+                raise SandboxIntegrityError("双套件验证调用参数无效。")
+            deadline = started + min(40, command_timeout)
+        else:
+            if save_private is not None or suite_directory is not None or nonce is not None or frozen_image is not None:
+                raise SandboxIntegrityError("独立验证角色缺失。")
+            manifest = self._manifest(run_id)
+            snapshot = await self._snapshot(run_id, "validation-start")
+            health = await self.runtime.health()
+            nonce = uuid.uuid4().hex
+        result = {"status": "blocked", "exit_code": None, "isolated": False, "stdout": "", "stderr": "",
+                  "test_count": 0, "image": None, "container_invoked": False, "reason": ""}
+        if paired:
+            result.update(verification_role=verification_role, verification_kind="python")
+        name = "agentforge-auto-" + uuid.uuid4().hex[:16]
+        cancelled = False
+        stage = None
+        receipt_id = None
+        try:
+            if paired:
+                manifest = self._manifest(run_id)
+                sources = await self.read(run_id)
+                snapshot = await self._snapshot(run_id, "validation-start", sources=sources)
+                health = await self.runtime.health()
+            result.update(candidate_sha256=snapshot["candidate_sha256"], hash=snapshot["candidate_sha256"],
+                          acceptance_sha256=manifest["acceptance_sha256"], runner_sha256=manifest["runner_sha256"],
+                          snapshot=snapshot["snapshot"])
+            web = manifest.get("web")
+            if web is not None:
+                result.update(web_runtime_sha256=manifest["web_runtime_sha256"], dependency_id=web["dependency_id"],
+                              lock_sha256=web["lock_sha256"], entrypoint=web["entrypoint"], verification_kind="http")
+            if not health["sandbox"]["available"]:
+                if paired:
+                    result["reason_code"] = "runtime_unavailable"
+                raise RuntimeErrorSafe(health["sandbox"]["reason"])
+            base = self._base(run_id)
+            mounts = ((base / "candidate", "/candidate"), (base / "trusted", "/trusted"), (base / "runner", "/runner"))
+            if paired:
+                stage = TemporaryDirectory(prefix="agentforge-validation-")
+                mounts = self._stage_verification(Path(stage.name), base, manifest, sources, suite_directory, result)
+            image_id = await self._validation_image(manifest, frozen_image)
             result["image"] = image_id
-            args = self.runtime._docker_command("run", "--rm", "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL",
+            user = ["--user", "65534:65534"]
+            if verification_role == "maintainer":
+                # Only the trusted suite loader gets to switch candidate subprocesses
+                # to an unprivileged identity. Docker's host and network limits remain.
+                user = ["--user", "0:0", "--cap-add", "SETUID", "--cap-add", "SETGID",
+                        "--cap-add", "KILL"]
+            args = self.runtime._docker_command("run", "--rm", "--name", name, "--pull=never",
+                       "--label", self._ownership_filter(), "--network", "none", "--read-only", "--cap-drop", "ALL",
                        "--security-opt", "no-new-privileges", "--memory", "128m", "--memory-swap", "128m", "--cpus", "1", "--pids-limit", "64",
-                       "--user", "65534:65534", "--workdir", "/tmp", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m")
+                       *user, "--workdir", "/tmp", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m")
             if web is not None:
                 args.extend(["--tmpfs", "/data:rw,noexec,nosuid,size=1m,mode=1777", "--env", "AGENTFORGE_DATA_DIR=/data"])
-            for source, target in ((base / "candidate", "/candidate"), (base / "trusted", "/trusted"), (base / "runner", "/runner")):
+            for source, target in mounts:
                 mount = await self.runtime._mount_path(source)
                 if "," in mount:
                     raise RuntimeErrorSafe("Docker 挂载路径含不支持的逗号。")
@@ -297,8 +495,19 @@ class AutonomousSandbox:
             args.extend([image_id, "python", "-I", "-B", "/runner/runner.py", nonce])
             if web is not None:
                 args.append(web["entrypoint"])
+            timeout = 40
+            if paired:
+                args.append(verification_role)
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    result["reason_code"] = "wall_budget_exhausted"
+                    raise RuntimeErrorSafe("剩余运行时限不足，未启动验证容器。")
+            marker = self.runtime.data_dir / "validation-cleanup" / "launched"
+            self._check(marker, self.runtime.data_dir)
+            if not marker.exists():
+                self._write(marker, "v1\n", self.runtime.data_dir)
             result["container_invoked"] = True
-            code, out, err = await self.runtime._command(args, timeout=40)
+            code, out, err = await self.runtime._command(args, timeout=timeout)
             result.update(exit_code=code, stdout=out, stderr=err, isolated=code not in (125, 126, 127), status="failed")
             prefix = "AGENTFORGE_AUTONOMOUS="
             attestations = []
@@ -307,7 +516,8 @@ class AutonomousSandbox:
                     try:
                         attestations.append(json.loads(line[len(prefix):]))
                     except ValueError:
-                        pass
+                        if paired:
+                            attestations.append(None)
             attestation = attestations[0] if len(attestations) == 1 else {}
             if not isinstance(attestation, dict):
                 attestation = {}
@@ -319,9 +529,13 @@ class AutonomousSandbox:
                 and (attestation.get("passed") is not True or (
                     attestation["http_requests"] > 0 and attestation["startup_error"] is None
                     and attestation["server_exit_code"] is None)))
+            if paired and web is not None and valid_web_receipt:
+                valid_web_receipt = (attestation["http_requests"] > 0 and attestation["startup_error"] is None
+                                     and attestation["server_exit_code"] is None)
             if (attestation.get("nonce") == nonce and type(count) is int and count > 0
                     and type(attestation.get("discovered")) is int and attestation["discovered"] == count
-                    and type(attestation.get("passed")) is bool and valid_web_receipt):
+                    and type(attestation.get("passed")) is bool and valid_web_receipt
+                    and (not paired or attestation.get("verification_role") == verification_role)):
                 result["test_count"] = count
                 result["attestation"] = attestation
                 if code == 0 and attestation["passed"]:
@@ -330,26 +544,69 @@ class AutonomousSandbox:
                     result.update(status="blocked", isolated=False, reason="验收回执与容器退出状态矛盾。")
             if not result["isolated"]:
                 result.update(status="blocked", reason="容器启动失败；未完成隔离验收。")
+                if paired:
+                    result["reason_code"] = "runtime_failure"
             elif not result.get("attestation"):
                 result.update(status="blocked", isolated=False, reason="独立验收缺少有效且非空的完整测试回执。")
+                if paired:
+                    result["reason_code"] = "evidence_mismatch"
             # A host-side edit during the container run invalidates the result.
             if await self.fingerprint(run_id) != result["candidate_sha256"]:
                 result.update(status="blocked", reason="候选在验证期间变化；本次结果不能用于完成判定。")
+                if paired:
+                    result["reason_code"] = "candidate_changed"
         except TimeoutError:
-            result.update(status="blocked", isolated=False, reason="Docker 命令超时；隔离验收执行状态未获完整确认，已请求清理。")
+            result.update(status="blocked", isolated=False, completion_unknown=bool(result["container_invoked"]),
+                          reason="Docker 命令超时；隔离验收执行状态未获完整确认。")
+            if paired:
+                result["reason_code"] = "runtime_timeout"
         except asyncio.CancelledError:
-            result.update(status="blocked", isolated=False, completion_unknown=True, reason="隔离验收被取消；执行是否完成未知，已请求清理。")
-            await self._save_result(run_id, result, started)
-            raise
+            cancelled = True
         except (OSError, RuntimeErrorSafe) as exc:
             result.update(status="blocked", reason=str(exc))
+            if paired:
+                result.setdefault("reason_code", "runtime_failure")
         finally:
-            try:
-                await self.runtime._command(self.runtime._docker_command("rm", "-f", name), timeout=5)
-            except (OSError, TimeoutError, RuntimeErrorSafe):
-                pass
-        await self._save_result(run_id, result, started)
-        return result
+            if result["container_invoked"]:
+                cleanup = asyncio.create_task(self._cleanup_validation_containers(name))
+                try:
+                    result["cleanup"] = await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    # The owning engine sends a single cancellation to verification.
+                    result["cleanup"] = await asyncio.shield(cleanup)
+            if cancelled:
+                result.update(status="blocked", isolated=False, completion_unknown=True,
+                              reason="隔离验收被取消；执行是否完成未知。")
+            elif result.get("cleanup", {}).get("status") == "unknown" and result["status"] == "passed":
+                result.update(status="blocked", reason="隔离测试已通过，但容器清理未获确认。")
+            if stage is not None:
+                try:
+                    stage.cleanup()
+                except OSError:
+                    result.update(status="blocked", reason_code="staging_cleanup_failed")
+            if paired:
+                if cancelled:
+                    result["reason_code"] = "cancelled"
+                elif result.get("cleanup", {}).get("status") == "unknown":
+                    result.update(status="blocked", reason_code="cleanup_unconfirmed")
+                receipt_id = self._save_private_result(result, started, save_private)
+            else:
+                await self._save_result(run_id, result, started)
+        if cancelled:
+            raise VerificationCancelled(result, receipt_id=receipt_id)
+        return receipt_id if paired else result
+
+    @staticmethod
+    def _save_private_result(result, started, save_private):
+        result["duration_ms"] = round((time.monotonic() - started) * 1000)
+        try:
+            receipt_id = save_private(result)
+            if not isinstance(receipt_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", receipt_id):
+                raise ValueError()
+        except (Exception, asyncio.CancelledError):
+            raise SandboxIntegrityError("无法安全持久化双套件验收回执。") from None
+        return receipt_id
 
     async def _save_result(self, run_id, result, started):
         result["duration_ms"] = round((time.monotonic() - started) * 1000)

@@ -85,6 +85,42 @@ class AutonomousModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["context"]["assignment"]["id"], task()["id"])
         self.assertEqual(self.records()[0]["task_id"], task()["id"])
 
+    async def test_profile_reserved_tokens_follow_the_live_local_request(self):
+        started, release = threading.Event(), threading.Event()
+        profile = {"id": "profile-a", "version": 1, "sha256": "a" * 64, "enabled": True,
+                   "name": "Unit profile", "description": "", "prompt": "", "capabilities": ["python"]}
+        run = {**self.run, "profile_snapshot": [profile]}
+        result = {"summary": "Pure local unit stub", "files": {}}
+
+        def fake_post(_payload):
+            started.set()
+            release.wait(5)
+            return response(result)
+
+        self.runtime._post.side_effect = fake_post
+        request = asyncio.create_task(self.adapter.work(run, {**task(), "profile_id": profile["id"]}, {}))
+        try:
+            await self.wait_started(started)
+            key = (profile["id"], profile["version"], profile["sha256"])
+            live = self.adapter.profile_reserved_tokens()
+            self.assertEqual(dict(live), {key: self.metrics()["reserved_tokens"]})
+            self.assertGreater(live[key], 0)
+        finally:
+            release.set()
+            await request
+        self.assertEqual(self.adapter.profile_reserved_tokens(), {})
+        self.assertEqual(self.metrics()["reserved_tokens"], 0)
+
+    def test_controller_task_schedule_fields_stay_bounded(self):
+        permitted = decision("dispatch", tasks=[{**task(), "priority": 2, "required_capabilities": ["python", "批量"]}])
+        self.assertEqual(validate_decision(permitted), permitted)
+        for invalid in ({"priority": True}, {"priority": -1}, {"priority": 3}, {"priority": 1.0},
+                        {"required_capabilities": "python"}, {"required_capabilities": ["python", "python"]},
+                        {"required_capabilities": [" python"]}, {"required_capabilities": ["x" * 65]},
+                        {"required_capabilities": [str(index) for index in range(33)]}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_decision(decision("dispatch", tasks=[{**task(), **invalid}]))
+
     async def test_analysis_only_worker_can_return_no_edits(self):
         result = {"summary": "The parser violates the empty-input requirement", "files": {}}
         self.runtime._post.return_value = response(result)

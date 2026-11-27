@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "time_unit": "virtual_ms",
+  "cases": [
+    {
+      "id": "critical_path",
+      "runs": [{
+        "id": "main",
+        "max_parallel": 1,
+        "tasks": [
+          {"id": "B", "depends_on": [], "write_paths": ["format.py"], "duration_ms": 5},
+          {"id": "A", "depends_on": [], "write_paths": ["numbers.py"], "duration_ms": 2},
+          {"id": "A2", "depends_on": ["A"], "write_paths": ["report.py"], "duration_ms": 3},
+          {"id": "A3", "depends_on": ["A2"], "write_paths": ["render.py"], "duration_ms": 4}
+        ]
+      }],
+      "expected": {
+        "legacy": {"waves": [["main", 0, 5, ["B"]], ["main", 5, 7, ["A"]], ["main", 7, 10, ["A2"]], ["main", 10, 14, ["A3"]]]},
+        "policy": {
+          "waves": [["main", 0, 2, ["A"]], ["main", 2, 5, ["A2"]], ["main", 5, 10, ["B"]], ["main", 10, 14, ["A3"]]],
+          "decisions": [
+            {"run": "main", "wave": 1, "task": "A", "fields": {"priority": 0, "critical_path_edges": 2, "ready_wait_waves": 0, "score": 4, "outcome": "selected"}},
+            {"run": "main", "wave": 1, "task": "B", "fields": {"priority": 0, "critical_path_edges": 0, "ready_wait_waves": 0, "score": 0, "reason": "wave_limit"}},
+            {"run": "main", "wave": 1, "task": "A2", "fields": {"ready": false, "reason": "dependency_pending"}},
+            {"run": "main", "wave": 3, "task": "B", "fields": {"score": 2, "ready_wait_waves": 2}}
+          ]
+        }
+      }
+    },
+    {
+      "id": "ready_age",
+      "runs": [{
+        "id": "main",
+        "max_parallel": 1,
+        "tasks": [
+          {"id": "H5", "priority": 1, "depends_on": ["H4"], "write_paths": ["high.py"], "duration_ms": 1},
+          {"id": "H4", "priority": 1, "depends_on": ["H3"], "write_paths": ["high.py"], "duration_ms": 1},
+          {"id": "H3", "priority": 1, "depends_on": ["H2"], "write_paths": ["high.py"], "duration_ms": 1},
+          {"id": "H2", "priority": 1, "depends_on": ["H1"], "write_paths": ["high.py"], "duration_ms": 1},
+          {"id": "H1", "priority": 1, "depends_on": [], "write_paths": ["high.py"], "duration_ms": 1},
+          {"id": "L", "depends_on": [], "write_paths": ["low.py"], "duration_ms": 1}
+        ]
+      }],
+      "expected": {
+        "legacy": {"waves": [["main", 0, 1, ["H1"]], ["main", 1, 2, ["H2"]], ["main", 2, 3, ["H3"]], ["main", 3, 4, ["H4"]], ["main", 4, 5, ["H5"]], ["main", 5, 6, ["L"]]]},
+        "policy": {
+          "waves": [["main", 0, 1, ["H1"]], ["main", 1, 2, ["H2"]], ["main", 2, 3, ["H3"]], ["main", 3, 4, ["H4"]], ["main", 4, 5, ["L"]], ["main", 5, 6, ["H5"]]],
+          "decisions": [
+            {"run": "main", "wave": 5, "task": "L", "fields": {"priority": 0, "critical_path_edges": 0, "first_ready_wave": 1, "ready_wait_waves": 4, "score": 4, "outcome": "selected"}},
+            {"run": "main", "wave": 5, "task": "H5", "fields": {"priority": 1, "critical_path_edges": 0, "first_ready_wave": 5, "ready_wait_waves": 0, "score": 3, "reason": "wave_limit"}}
+          ]
+        }
+      }
+    },
+    {
+      "id": "stable_ties",
+      "runs": [{
+        "id": "main",
+        "max_parallel": 1,
+        "tasks": [
+          {"id": "new", "priority": 1, "depends_on": ["seed3"], "write_paths": ["new.py"], "duration_ms": 1},
+          {"id": "z-old", "depends_on": [], "write_paths": ["one.py"], "duration_ms": 1},
+          {"id": "a-old", "depends_on": [], "write_paths": ["two.py"], "duration_ms": 1},
+          {"id": "seed1", "priority": 2, "depends_on": [], "write_paths": ["seed.py"], "duration_ms": 1},
+          {"id": "seed2", "priority": 2, "depends_on": ["seed1"], "write_paths": ["seed.py"], "duration_ms": 1},
+          {"id": "seed3", "priority": 2, "depends_on": ["seed2"], "write_paths": ["seed.py"], "duration_ms": 1}
+        ]
+      }],
+      "expected": {"policy": {
+        "waves": [["main", 0, 1, ["seed1"]], ["main", 1, 2, ["seed2"]], ["main", 2, 3, ["seed3"]], ["main", 3, 4, ["z-old"]], ["main", 4, 5, ["a-old"]], ["main", 5, 6, ["new"]]],
+        "decisions": [
+          {"run": "main", "wave": 4, "task": "new", "fields": {"first_ready_wave": 4, "score": 3, "reason": "wave_limit"}},
+          {"run": "main", "wave": 4, "task": "z-old", "fields": {"first_ready_wave": 1, "score": 3, "outcome": "selected"}},
+          {"run": "main", "wave": 4, "task": "a-old", "fields": {"first_ready_wave": 1, "score": 3, "reason": "wave_limit"}}
+        ]
+      }}
+    },
+    {
+      "id": "write_conflict",
+      "runs": [{
+        "id": "main",
+        "max_parallel": 2,
+        "tasks": [
+          {"id": "A", "depends_on": [], "write_paths": ["numbers.py"], "duration_ms": 2},
+          {"id": "B", "depends_on": [], "write_paths": ["Numbers.py"], "duration_ms": 3},
+          {"id": "C", "depends_on": [], "write_paths": ["format.py"], "duration_ms": 5},
+          {"id": "D", "depends_on": ["A", "B"], "write_paths": ["report.py"], "duration_ms": 1}
+        ]
+      }],
+      "expected": {
+        "legacy": {"waves": [["main", 0, 5, ["A", "C"]], ["main", 5, 8, ["B"]], ["main", 8, 9, ["D"]]]},
+        "policy": {
+          "waves": [["main", 0, 5, ["A", "C"]], ["main", 5, 8, ["B"]], ["main", 8, 9, ["D"]]],
+          "decisions": [
+            {"run": "main", "wave": 1, "task": "B", "fields": {"ready": true, "reason": "write_conflict", "overlapping_paths": ["numbers.py"]}},
+            {"run": "main", "wave": 1, "task": "D", "fields": {"ready": false, "reason": "dependency_pending"}},
+            {"run": "main", "wave": 2, "task": "D", "fields": {"ready": false, "reason": "dependency_pending"}}
+          ]
+        }
+      }
+    },
+    {
+      "id": "profile_load",
+      "profiles": [
+        {"id": "profile-z", "version": 1, "sha256": "e69d81bae9d8c17a107fa1b026207f7121d4d0e36ed709982942a9b8c43176ee", "enabled": true, "capabilities": ["python"]},
+        {"id": "profile-a", "version": 1, "sha256": "02a7b1d50beefecd8fe274f0161a3fd04f77c86dfab1737ae9d42ccb7ac57bcb9", "enabled": true, "capabilities": ["python"]}
+      ],
+      "runs": [
+        {"id": "first", "max_parallel": 1, "tasks": [
+          {"id": "Hold", "required_capabilities": ["python"], "depends_on": [], "write_paths": ["one.py"], "duration_ms": 5}
+        ]},
+        {"id": "second", "max_parallel": 1, "tasks": [
+          {"id": "Choose", "required_capabilities": ["python"], "depends_on": [], "write_paths": ["two.py"], "duration_ms": 6},
+          {"id": "Released", "required_capabilities": ["python"], "depends_on": ["Choose"], "write_paths": ["three.py"], "duration_ms": 1}
+        ]}
+      ],
+      "expected": {"policy": {
+        "waves": [["first", 0, 5, ["Hold"]], ["second", 0, 6, ["Choose"]], ["second", 6, 7, ["Released"]]],
+        "decisions": [
+          {"run": "first", "wave": 1, "task": "Hold", "fields": {"profile_loads": {"profile-a": 0, "profile-z": 0}, "selected_profile_id": "profile-a"}},
+          {"run": "second", "wave": 1, "task": "Choose", "fields": {"profile_loads": {"profile-a": 1, "profile-z": 0}, "selected_profile_id": "profile-z"}},
+          {"run": "second", "wave": 2, "task": "Released", "fields": {"profile_loads": {"profile-a": 0, "profile-z": 0}, "selected_profile_id": "profile-a"}}
+        ]
+      }}
+    }
+  ]
+}

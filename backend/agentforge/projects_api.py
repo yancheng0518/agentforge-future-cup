@@ -5,8 +5,10 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import sqlite3
 import zipfile
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -14,10 +16,17 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .autonomous_sandbox import _json
+from .autonomous_admission import AdmissionUnavailable
+from .autonomous_api import admission_error
+from .autonomous_model import canonical_sha256
+from .completion_gate import MaintainerStore, expected_envelope, public_receipt
 from .projects import ProjectStore, ProjectConflictError
 from .project_runner import ProjectRunner
-from .project_tools import ProjectTools
 from .runtime import RuntimeErrorSafe
+from .web_config import web_runtime_sha256
+
+LOGGER = logging.getLogger(__name__)
+UNCONFIRMED_REVISION = 'publication_revision_unconfirmed'
 
 
 class Input(BaseModel):
@@ -70,17 +79,19 @@ def mount_projects(app, root, data_dir, engine):
     directory = Path(data_dir) / 'projects'
     projects = ProjectStore(directory / 'projects.sqlite3')
     runner = ProjectRunner(engine.runtime, directory, projects)
+    engine.maintainer_suites = MaintainerStore(directory.parent / 'verification-private', projects)
+    app.state.maintainer_suites = engine.maintainer_suites
     request_path = directory / 'requests.sqlite3'
-    with sqlite3.connect(request_path) as db:
+
+    @contextmanager
+    def request_database(*, timeout=5):
+        with closing(sqlite3.connect(request_path, timeout=timeout)) as db, db:
+            yield db
+
+    with request_database() as db:
         db.execute('CREATE TABLE IF NOT EXISTS requests (project_id TEXT, key TEXT, request_hash TEXT, run_id TEXT UNIQUE, completed INTEGER DEFAULT 0, PRIMARY KEY(project_id,key))')
         db.execute('CREATE UNIQUE INDEX IF NOT EXISTS active_project ON requests(project_id) WHERE completed=0')
         db.execute('CREATE TABLE IF NOT EXISTS execution_requests (project_id TEXT, key TEXT, request_hash TEXT, response TEXT, PRIMARY KEY(project_id,key))')
-        # Single-process local server: terminal records left by a previous process
-        # cannot still have an in-flight publication callback in this process.
-        for (run_id,) in db.execute('SELECT run_id FROM requests WHERE completed=0').fetchall():
-            previous = engine.store.run(run_id)
-            if not previous or previous.get('status') not in ('queued', 'running'):
-                db.execute('UPDATE requests SET completed=1 WHERE run_id=?', (run_id,))
     router = APIRouter(prefix='/api/projects')
     lock = asyncio.Lock()
 
@@ -105,13 +116,107 @@ def mount_projects(app, root, data_dir, engine):
             values = [json.loads(row[0]) for row in db.execute('SELECT body FROM runs ORDER BY rowid DESC')]
         return [public_run(run) for run in values if run.get('project_id') == project_id]
 
-    def clean_requests(db):
-        for row in db.execute('SELECT run_id FROM requests WHERE completed=0').fetchall():
-            run = engine.store.run(row[0])
-            terminal = not run or bool(run.get('publication')) or any(
-                event['type'] in ('terminal', 'interrupted_recovery') for event in engine.store.events(row[0]))
-            if terminal:
-                db.execute('UPDATE requests SET completed=1 WHERE run_id=?', (row[0],))
+    def saved_publication(revision):
+        publication = {'status': 'saved', 'revision_id': revision['id'], 'number': revision['number'],
+                       'source_sha256': revision['source_sha256'], 'original_files_untouched': True}
+        if revision.get('web'):
+            publication.update(web_runtime_sha256=web_runtime_sha256(revision['web']),
+                               dependency_id=revision['web']['dependency_id'])
+        evidence = revision['verification'].get('verification_receipts')
+        if evidence:
+            publication.update(candidate_sha256=revision['source_sha256'], receipt_ids=evidence,
+                               sequence=revision['verification']['verification_sequence'])
+        return publication
+
+    def confirmed_revision(run, project_id):
+        revision = projects.revision_for_run(run['id'])
+        verified_hash = run.get('verified_hash')
+        if (revision and verified_hash and run.get('status') == 'succeeded'
+                and revision['project_id'] == project_id == run.get('project_id')
+                and revision['parent_id'] == run.get('base_revision_id')
+                and revision['source_sha256'] == canonical_sha256(revision['files']) == verified_hash
+                and revision['verification'].get('verified_hash') == verified_hash):
+            return revision
+        return None
+
+    def paired_publication_claim(run):
+        value = run.get('publication') or {}
+        return run.get('verification_policy', {}).get('required') is True and (
+            value.get('status') == 'saved' or value.get('reason_code') == UNCONFIRMED_REVISION)
+
+    def unconfirmed_publication(run):
+        previous = run['publication']
+        return {'status': 'not_saved', 'completion_unknown': True, 'reason_code': UNCONFIRMED_REVISION,
+                'reason': '当前版本库无法核对之前的提交凭证，保留记录，未再次发布。',
+                'previous_revision_id': previous.get('revision_id') or previous.get('previous_revision_id'),
+                'candidate_sha256': previous.get('candidate_sha256') or previous.get('source_sha256'),
+                'receipt_ids': previous.get('receipt_ids', {}), 'sequence': previous.get('sequence')}
+
+    def record_reconciled_publication(run_id, publication):
+        def plan(current, _steps, _events):
+            if current.get('publication') == publication:
+                return {}, [], []
+            return {'publication': publication}, [], [
+                dict(type='project_revision_recovery', message='已核对版本库中的提交凭证', data=publication)]
+        engine.store.commit_run_evidence(run_id, plan)
+
+    def reconcile_request(db, project_id, run_id):
+        """Complete an intent using durable evidence; never call the publisher."""
+        run = engine.store.run(run_id)
+        if run is not None:
+            revision = confirmed_revision(run, project_id)
+            existing = revision or projects.revision_for_run(run_id)
+            if revision:
+                publication = saved_publication(revision)
+            elif paired_publication_claim(run):
+                publication = unconfirmed_publication(run)
+            elif existing or not run.get('publication') or run['publication']['status'] == 'saved':
+                unstarted = (not existing and run.get('admission', {}).get('execution_started') is False
+                             and not run.get('model_metrics', {}).get('model_calls', 0))
+                publication = {'status': 'not_saved', 'completion_unknown': not unstarted,
+                               'reason': ('运行未开始，未推进项目版本。' if unstarted
+                                          else '重启后没有可确认的版本提交凭证，未重新发布。')}
+            else:
+                publication = run['publication']
+            if publication != run.get('publication'):
+                record_reconciled_publication(run_id, publication)
+        db.execute('UPDATE requests SET completed=1 WHERE run_id=?', (run_id,))
+        completed = db.execute('SELECT completed FROM requests WHERE run_id=?', (run_id,)).fetchone()
+        if completed is None or completed[0] != 1:
+            raise RuntimeErrorSafe('项目意图终态未落库')
+
+    def project_intents():
+        with request_database() as db:
+            return {row[0] for row in db.execute('SELECT run_id FROM requests')}
+
+    async def recover_requests():
+        async with lock:
+            with request_database() as db:
+                rows = db.execute('SELECT project_id,run_id FROM requests WHERE completed=0').fetchall()
+                for project_id, run_id in rows:
+                    reconcile_request(db, project_id, run_id)
+            # A restored project DB can be older even though the request finished.
+            # Check only paired publication claims. Legacy terminal history is untouched.
+            with engine.store.connect() as db:
+                claims = [json.loads(row[0]) for row in db.execute(
+                    """SELECT body FROM runs
+                       WHERE json_extract(body,'$.verification_policy.required')=1
+                         AND (json_extract(body,'$.publication.status')='saved'
+                              OR json_extract(body,'$.publication.reason_code')=?)""",
+                    (UNCONFIRMED_REVISION,))]
+            for run in claims:
+                revision = confirmed_revision(run, run['project_id'])
+                publication = saved_publication(revision) if revision else unconfirmed_publication(run)
+                if publication != run.get('publication'):
+                    record_reconciled_publication(run['id'], publication)
+
+    async def complete_request(run_id):
+        async with lock:
+            with request_database() as db:
+                row = db.execute('SELECT project_id FROM requests WHERE run_id=? AND completed=0',
+                                 (run_id,)).fetchone()
+                if row:
+                    reconcile_request(db, row[0], run_id)
 
     async def publish_locked(run_id):
         run = engine.store.run(run_id)
@@ -119,25 +224,43 @@ def mount_projects(app, root, data_dir, engine):
             return
         publication = {'status': 'not_saved', 'reason': '运行未达到保存验证版本的条件'}
         try:
-            if run['status'] == 'succeeded':
+            already_published = confirmed_revision(run, run['project_id'])
+            if already_published:
+                publication = saved_publication(already_published)
+            elif paired_publication_claim(run):
+                publication = unconfirmed_publication(run)
+                if publication != run.get('publication'):
+                    record_reconciled_publication(run_id, publication)
+                return
+            elif run['status'] == 'succeeded':
                 files = await engine.sandbox.read(run_id)
-                fingerprint = await engine.sandbox.fingerprint(run_id)
+                gate, candidate = await engine.assess_completion(run_id, files=files, stage='publication')
+                fingerprint = gate['candidate_sha256']
                 test = run['verifications'][-1] if run['verifications'] else {}
-                if fingerprint != run.get('verified_hash'):
-                    raise RuntimeErrorSafe('当前候选与已验证哈希不同，未保存新版本。')
+                if gate['status'] != 'passed':
+                    if not run.get('verification_policy', {}).get('required'):
+                        raise RuntimeErrorSafe('当前候选与已验证哈希不同，或语义审查缺失，未保存新版本。')
+                    publication = {'status': 'not_saved', 'reason': '发布前完成条件复核未通过。',
+                                   'reason_code': gate['reason'], 'candidate_sha256': fingerprint,
+                                   'receipt_ids': gate['receipt_ids'], 'sequence': gate['sequence']}
+                    engine.store.update_run(run_id, publication=publication)
+                    engine.store.event(run_id, 'project_revision', '验证候选未合入项目', data=publication)
+                    return
+                if gate['receipt_ids']:
+                    receipt = engine.maintainer_suites.read_receipt(gate['receipt_ids']['ai_frozen'])
+                    expected = expected_envelope(run, candidate, run['verification_policy'], 'ai_frozen', gate['sequence'])
+                    test = public_receipt(receipt, expected)
                 verification = {'status': 'passed', 'candidate_sha256': fingerprint,
-                                'verified_hash': run['verified_hash'], 'test': test,
+                                'verified_hash': fingerprint, 'test': test,
                                 'review': run.get('quality_review'), 'source_run': run_id,
                                 'coverage_notice': 'AI生成验收与模型审查，不代表所有业务均已验证'}
+                if gate['receipt_ids']:
+                    verification.update(verification_receipts=gate['receipt_ids'], verification_sequence=gate['sequence'])
                 result = projects.promote(run['project_id'], run['base_revision_id'], run_id,
                                           files, run['bundle']['acceptance'], verification)
-                revision = result['revision']
-                publication = {'status': 'saved', 'revision_id': revision['id'], 'number': revision['number'],
-                               'source_sha256': revision['source_sha256'], 'original_files_untouched': True}
-                if revision.get('web'):
-                    from .web_config import web_runtime_sha256
-                    publication.update(web_runtime_sha256=web_runtime_sha256(revision['web']),
-                                       dependency_id=revision['web']['dependency_id'])
+                publication = saved_publication(result['revision'])
+            if publication == run.get('publication'):
+                return
             engine.store.update_run(run_id, publication=publication)
             engine.store.event(run_id, 'project_revision', '项目版本保存结果', data=publication)
         except ProjectConflictError:
@@ -148,15 +271,13 @@ def mount_projects(app, root, data_dir, engine):
             publication = {'status': 'failed', 'reason': str(exc) if isinstance(exc, (ValueError, RuntimeErrorSafe)) else type(exc).__name__}
             engine.store.update_run(run_id, publication=publication)
             engine.store.event(run_id, 'project_revision', '版本保存失败，候选与记录保留', data=publication)
-        finally:
-            with sqlite3.connect(request_path) as db:
-                db.execute('UPDATE requests SET completed=1 WHERE run_id=?', (run_id,))
 
     async def publish(run_id):
         async with lock:
             await publish_locked(run_id)
 
     engine.completion_callback = publish
+    engine.request_completion_callback = complete_request
     from .web_api import mount_web
     from .web_tools import WebProjectTools
     previews = mount_web(app, root, data_dir, engine, projects)
@@ -217,6 +338,18 @@ def mount_projects(app, root, data_dir, engine):
     async def revision(project_id: str, revision_id: str):
         return revision_or_404(project_id, revision_id)
 
+    def frozen_web_lock(revision):
+        web = revision['web']
+        try:
+            available = app.state.web_configuration(web['dependency_id'], web['entrypoint'], revision['files'])
+            if available != web:
+                return None
+            lock_path = Path(data_dir) / 'web/dependencies/bundles' / web['dependency_id'] / 'requirements.lock'
+            lock = lock_path.read_bytes()
+        except (RuntimeErrorSafe, OSError, ValueError):
+            return None
+        return lock if hashlib.sha256(lock).hexdigest() == web['lock_sha256'] else None
+
     @router.get('/{project_id}/revisions/{revision_id}/download')
     async def download(project_id: str, revision_id: str):
         revision = revision_or_404(project_id, revision_id)
@@ -231,11 +364,17 @@ def mount_projects(app, root, data_dir, engine):
                 {key: value for key, value in revision.items() if key != 'files'}, ensure_ascii=False, indent=2))
             if revision.get('web'):
                 web = revision['web']
-                app.state.web_configuration(web['dependency_id'], web['entrypoint'], revision['files'])
-                lock_path = Path(data_dir) / 'web/dependencies/bundles' / web['dependency_id'] / 'requirements.lock'
-                archive.writestr('requirements.txt', '\n'.join(web['requirements']) + '\n')
-                archive.writestr('requirements.lock', lock_path.read_bytes())
-                archive.writestr('RUNNING.txt', 'Web 工程：通过 AgentForge 准备冻结依赖，再启动隔离预览。入口 '+web['entrypoint']+'，PORT=8080；不要在宿主机执行候选。\n版本与验收来源见 '+metadata_name+'。\n')
+                lock = frozen_web_lock(revision)
+                if lock is None:
+                    guidance = ('冻结 Web 依赖缺失或无法校验。此包仅供源码检查，不能直接运行或完整复现。\n'
+                                f'原版本、验收记录与冻结依赖声明见 {metadata_name}。\n')
+                else:
+                    archive.writestr('requirements.txt', '\n'.join(web['requirements']) + '\n')
+                    archive.writestr('requirements.lock', lock)
+                    guidance = (f'Web 工程：通过 AgentForge 准备冻结依赖，再启动隔离预览。'
+                                f'入口 {web["entrypoint"]}，PORT=8080；不要在宿主机执行候选。\n'
+                                f'版本与验收来源见 {metadata_name}。\n')
+                archive.writestr('RUNNING.txt', guidance)
             else:
                 archive.writestr('RUNNING.txt', '标准库 Python 工程。入口与参数请参阅源码。平台 Docker 运行工作目录和 AGENTFORGE_DATA_DIR 均为 /data。\n导入版本未自动验证；验收状态见 '+metadata_name+'。\n')
         return Response(output.getvalue(), media_type='application/zip', headers={
@@ -253,33 +392,64 @@ def mount_projects(app, root, data_dir, engine):
 
     @router.post('/{project_id}/runs', status_code=201)
     async def create_run(project_id: str, body: RunInput):
-        project_or_404(project_id)
         request_hash = hashlib.sha256(_json(body.model_dump()).encode()).hexdigest()
-        async with lock:
-            # Check a previous submission before health/version gates: retries never charge again.
-            with sqlite3.connect(request_path) as db:
+
+        def replay():
+            with request_database() as db:
                 previous = db.execute('SELECT request_hash,run_id FROM requests WHERE project_id=? AND key=?',
                                       (project_id, body.idempotency_key)).fetchone()
-            if previous:
-                if previous[0] != request_hash:
-                    raise HTTPException(409, '提交标识已经用于不同需求，请刷新后重新提交')
-                run = engine.store.run(previous[1])
-                if not run:
-                    raise HTTPException(409, '原运行记录不可用，未重复发送模型请求')
-                return public_run(run)
+            if previous is None:
+                return None
+            if previous[0] != request_hash:
+                LOGGER.info('Dynamic project admission rejected: idempotency_conflict')
+                raise HTTPException(409, '提交标识已经用于不同需求，请刷新后重新提交')
+            run = engine.store.run(previous[1])
+            if not run:
+                LOGGER.warning('Dynamic project intent has no run record: %s', previous[1])
+                raise HTTPException(409, '原运行记录不可用，未重复发送模型请求')
+            return public_run(run)
+
+        async with lock:
+            previous = replay()
+            if previous is not None:
+                return previous
+
+        preflight_error = None
+        try:
+            project_or_404(project_id)
             health = await engine.runtime.health()
             if not health['model']['configured'] or not health['sandbox']['available']:
                 raise HTTPException(409, '需要真实模型和 Docker；不会切换为模拟或主机执行')
-            if sum(not task.done() for task in engine.tasks.values()) >= 2:
-                raise HTTPException(429, '最多并发两个动态运行')
             revision = revision_or_404(project_id, body.base_revision_id)
             if revision.get('web'):
-                try:
-                    await app.state.validate_web_runtime(revision['web'])
-                except (RuntimeErrorSafe, ValueError) as exc:
-                    raise HTTPException(409, str(exc)) from None
+                await app.state.validate_web_runtime(revision['web'])
+        except HTTPException as exc:
+            preflight_error = exc
+        except (RuntimeErrorSafe, ValueError, OSError, TimeoutError) as exc:
+            detail = str(exc) if isinstance(exc, (RuntimeErrorSafe, ValueError)) else type(exc).__name__
+            preflight_error = HTTPException(409, detail)
+
+        async with lock:
+            # Another request may commit the same key while this preflight awaits.
+            previous = replay()
+            if previous is not None:
+                return previous
+            if preflight_error is not None:
+                raise preflight_error
             if project_or_404(project_id)['head_revision_id'] != body.base_revision_id:
+                LOGGER.info('Dynamic project admission rejected: stale_base_revision')
                 raise HTTPException(409, '项目版本已更新，请刷新后在当前版本上继续修改')
+            with request_database() as db:
+                active = db.execute('SELECT run_id FROM requests WHERE project_id=? AND completed=0',
+                                    (project_id,)).fetchone()
+                if active:
+                    previous_run = engine.store.run(active[0])
+                    if (engine.admission.get(active[0]) or
+                            (previous_run and previous_run['status'] in ('queued', 'running'))):
+                        LOGGER.info('Dynamic project admission rejected: project_active')
+                        raise HTTPException(409, '该项目已有运行，请等待完成后继续修改')
+                    # Repair a durable leftover if a previous completion could not update SQLite.
+                    reconcile_request(db, project_id, active[0])
             try:
                 if body.profile_refs is None:
                     profiles = [value for value in projects.list_profiles() if value['enabled']]
@@ -292,20 +462,24 @@ def mount_projects(app, root, data_dir, engine):
                 refs = ([ref.model_dump() for ref in body.knowledge_refs] if body.knowledge_refs is not None
                         else [{'id': doc['id'], 'version': doc['version']} for doc in projects.knowledge(project_id)])
                 knowledge = projects.select_knowledge(project_id, refs)
-                with sqlite3.connect(request_path, timeout=15) as db:
-                    db.execute('BEGIN IMMEDIATE')
-                    clean_requests(db)
-                    if db.execute('SELECT 1 FROM requests WHERE project_id=? AND completed=0', (project_id,)).fetchone():
-                        raise HTTPException(409, '该项目已有运行，请等待完成后继续修改')
-                    run = engine.create_run_from_project(body.requirement, revision, body.budget, profiles, knowledge)
-                    db.execute('INSERT INTO requests(project_id,key,request_hash,run_id) VALUES (?,?,?,?)',
-                               (project_id, body.idempotency_key, request_hash, run['id']))
-                engine.start(run['id'])
-                return public_run(run)
             except KeyError:
                 raise HTTPException(422, '所选配置或资料版本不存在或不属于本项目') from None
             except (ValueError, RuntimeErrorSafe) as exc:
                 raise HTTPException(422, str(exc)) from None
+
+            def persist_intent(run_id):
+                with request_database(timeout=15) as db:
+                    db.execute('INSERT INTO requests(project_id,key,request_hash,run_id) VALUES (?,?,?,?)',
+                               (project_id, body.idempotency_key, request_hash, run_id))
+
+            try:
+                run = engine.submit_admitted('project', lambda run_id: engine.create_run_from_project(
+                    body.requirement, revision, body.budget, profiles, knowledge, run_id=run_id), persist_intent)
+            except AdmissionUnavailable as exc:
+                raise admission_error(exc, '最多并发两个动态运行') from None
+            except (ValueError, RuntimeErrorSafe) as exc:
+                raise HTTPException(422, str(exc)) from None
+            return public_run(run)
 
     @router.post('/{project_id}/execute', status_code=201)
     async def execute(project_id: str, body: ExecutionInput):
@@ -313,7 +487,7 @@ def mount_projects(app, root, data_dir, engine):
         if revision.get('web'):
             raise HTTPException(422, 'Web 项目使用浏览器预览与 HTTP 工具，不使用短时 CLI 执行。')
         request_hash = hashlib.sha256(_json(body.model_dump()).encode()).hexdigest()
-        with sqlite3.connect(request_path, timeout=15) as db:
+        with request_database(timeout=15) as db:
             db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT request_hash,response FROM execution_requests WHERE project_id=? AND key=?',
                                   (project_id, body.idempotency_key)).fetchone()
@@ -327,7 +501,7 @@ def mount_projects(app, root, data_dir, engine):
                        (project_id, body.idempotency_key, request_hash))
         try:
             result = await runner.execute(project_id, revision, body.entrypoint, body.args)
-            with sqlite3.connect(request_path) as db:
+            with request_database() as db:
                 db.execute('UPDATE execution_requests SET response=? WHERE project_id=? AND key=?',
                            (_json(result), project_id, body.idempotency_key))
             return result
@@ -337,3 +511,4 @@ def mount_projects(app, root, data_dir, engine):
     app.include_router(router)
     app.state.project_store, app.state.project_runner = projects, runner
     app.state.project_publish = publish
+    app.state.project_intents, app.state.project_recover = project_intents, recover_requests

@@ -39,15 +39,18 @@ def _diagnostic():
     return b"".join(_log_chunks)[-8000:].decode("utf-8", errors="replace")
 
 
-def start_server(entrypoint):
+def start_server(entrypoint, *, private=False):
     """A startup error becomes an error of each real test, never an empty pass."""
     global _process, _startup_error, _calls
     _calls, _startup_error = 0, None
     _log_chunks.clear()
+    candidate_options = ({"user": 65534, "group": 65534, "extra_groups": [],
+                          "env": {**os.environ, "HOME": "/tmp"}} if private else {})
     try:
         _process = subprocess.Popen([sys.executable, "-I", "-B", "/runner/serve.py", entrypoint],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    cwd="/candidate", start_new_session=True)
+                                    cwd="/candidate", start_new_session=True, stdin=subprocess.DEVNULL,
+                                    **candidate_options)
         threading.Thread(target=_drain, args=(_process.stdout,), daemon=True).start()
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:

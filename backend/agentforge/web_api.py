@@ -8,8 +8,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import re
 import sqlite3
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -44,7 +44,13 @@ def mount_web(app, root, data_dir, engine, projects):
     dependencies = WebDependencies(engine.runtime, directory / 'dependencies')
     previews = WebPreviewManager(engine.runtime, directory / 'previews')
     registry = directory / 'requests.sqlite3'
-    with sqlite3.connect(registry) as db:
+
+    @contextmanager
+    def request_database():
+        with closing(sqlite3.connect(registry)) as db, db:
+            yield db
+
+    with request_database() as db:
         db.execute('CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,key TEXT UNIQUE,payload TEXT,body TEXT)')
         db.execute('CREATE TABLE IF NOT EXISTS preview_requests(key TEXT PRIMARY KEY,payload TEXT,preview_id TEXT)')
         db.execute('CREATE TABLE IF NOT EXISTS preview_outcomes(key TEXT PRIMARY KEY,identity TEXT UNIQUE,body TEXT)')
@@ -57,7 +63,7 @@ def mount_web(app, root, data_dir, engine, projects):
         return hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]
 
     def outcome(identity):
-        with sqlite3.connect(registry) as db:
+        with request_database() as db:
             row = db.execute('SELECT body FROM preview_outcomes WHERE identity=?', (identity,)).fetchone()
         return json.loads(row[0]) if row else None
 
@@ -73,7 +79,7 @@ def mount_web(app, root, data_dir, engine, projects):
         else:
             with path.open('x', encoding='utf-8') as stream:
                 stream.write(body)
-        with sqlite3.connect(registry) as db:
+        with request_database() as db:
             previous = db.execute('SELECT identity,body FROM preview_outcomes WHERE key=?', (key,)).fetchone()
             if previous:
                 if previous != (record['id'], body):
@@ -84,7 +90,7 @@ def mount_web(app, root, data_dir, engine, projects):
 
     def preview_records(owner=None):
         values = {record['id']: record for record in previews.records(owner)}
-        with sqlite3.connect(registry) as db:
+        with request_database() as db:
             for (body,) in db.execute('SELECT body FROM preview_outcomes'):
                 record = json.loads(body)
                 if record['id'] not in values and (owner is None or all(record.get('owner', {}).get(k) == v for k,v in owner.items())):
@@ -97,14 +103,14 @@ def mount_web(app, root, data_dir, engine, projects):
         return sorted(values.values(), key=lambda record: record['created_at'], reverse=True)
 
     def job(identity):
-        with sqlite3.connect(registry) as db:
+        with request_database() as db:
             row = db.execute('SELECT body FROM jobs WHERE id=?', (identity,)).fetchone()
         if not row:
             raise HTTPException(404, '依赖准备记录不存在')
         return json.loads(row[0])
 
     def store_job(record):
-        with sqlite3.connect(registry) as db:
+        with request_database() as db:
             db.execute('UPDATE jobs SET body=? WHERE id=?', (_json(record), record['id']))
         folder = directory / 'job-evidence' / record['id']
         folder.mkdir(parents=True, exist_ok=True)
@@ -153,7 +159,7 @@ def mount_web(app, root, data_dir, engine, projects):
     async def start_dependency(body: PrepareInput):
         payload = _json({'requirements': body.requirements})
         async with lock:
-            with sqlite3.connect(registry) as db:
+            with request_database() as db:
                 previous = db.execute('SELECT id,payload FROM jobs WHERE key=?', (body.idempotency_key,)).fetchone()
                 if previous:
                     if previous[1] != payload:
@@ -207,7 +213,7 @@ def mount_web(app, root, data_dir, engine, projects):
         payload = _json({'project_id': project_id, 'revision_id': body.revision_id})
         key = project_id + ':' + body.idempotency_key
         async with lock:
-            with sqlite3.connect(registry) as db:
+            with request_database() as db:
                 previous = db.execute('SELECT payload,preview_id FROM preview_requests WHERE key=?', (key,)).fetchone()
                 if previous:
                     if previous[0] != payload:
@@ -251,13 +257,13 @@ def mount_web(app, root, data_dir, engine, projects):
                 return result
 
     async def recover():
-        with sqlite3.connect(registry) as db:
+        with request_database() as db:
             pending = [json.loads(row[0]) for row in db.execute('SELECT body FROM jobs') if json.loads(row[0])['status'] == 'running']
         for record in pending:
             record.update(status='interrupted', error='工作台重启，依赖准备状态未确认；不会自动重放。', finished_at=now())
             store_job(record)
         await previews.recover()
-        with sqlite3.connect(registry) as db:
+        with request_database() as db:
             preview_pending = db.execute('SELECT key,payload FROM preview_requests WHERE preview_id IS NULL').fetchall()
         for key, payload in preview_pending:
             folder = directory / 'preview-request-evidence' / preview_attempt_id(key)

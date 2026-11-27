@@ -9,13 +9,21 @@ import asyncio
 from copy import deepcopy
 import hashlib
 import json
+import logging
 import re
 import time
 from uuid import uuid4
 
-from .autonomous_model import (AutonomousModel, ModelBudgetExceeded, validate_intake, validate_web_intake, validate_review,
-                               canonical_sha256, freeze_configuration, merge_acceptance, validate_project_tool)
-from .autonomous_sandbox import AutonomousSandbox, SandboxIntegrityError, _sources, _path
+from .autonomous_admission import AdmissionUnavailable, AutonomousAdmission
+from .autonomous_model import (AutonomousModel, ModelBudgetExceeded, ModelProtocolError, ModelTransportError,
+                               validate_intake, validate_web_intake, validate_review,
+                               canonical_sha256, freeze_configuration, merge_acceptance, validate_project_tool,
+                               OPTIONAL_TASK_FIELDS, validate_task_schedule)
+from .autonomous_scheduler import AutonomousScheduler, STRATEGY_VERSION
+from .autonomous_sandbox import (AutonomousSandbox, SandboxApplyEvidenceError, SandboxIntegrityError,
+                                 VerificationCancelled, _sources, _path)
+from .completion_gate import (ROLES, VerificationEvidenceError, completion_gate, digest, environment_of,
+                              expected_envelope, public_receipt, verification_context)
 from .runtime import RuntimeErrorSafe
 from .storage import now
 from .web_config import validate_web_config, web_runtime_sha256
@@ -30,6 +38,10 @@ LIMITS = dict(max_calls=(1, 100), max_tokens=(4096, 1000000),
               max_output_tokens=(512, 8192), max_steps=(1, 60),
               max_tasks=(1, 64), max_parallel=(1, 4),
               max_verifications=(1, 20), wall_seconds=(30, 3600))
+LOGGER = logging.getLogger(__name__)
+ACTIVE_RUN_STATES = ("queued", "running")
+LEASE_FIELDS = ("lease_id", "run_id", "generation")
+INTERRUPTED_STEP = "Execution interrupted; completion unconfirmed"
 
 
 def budget_config(value=None):
@@ -64,14 +76,20 @@ class AutonomousEngine:
         self.tasks = {}
         self.running = set()
         self.deadlines = {}
+        self.admission = AutonomousAdmission()
+        self.scheduler = AutonomousScheduler(self.admission.generation)
+        self.finalizers = {}
+        self._close_task = None
         self.completion_callback = None
+        self.request_completion_callback = None
         self.project_tool_callback = None
         self.project_cleanup_callback = None
+        self.maintainer_suites = None
 
-    def create_run(self, bundle, budget=None):
+    def create_run(self, bundle, budget=None, *, run_id=None):
         frozen = self.sandbox.validate_bundle(bundle)
         limits = budget_config(budget)
-        run = dict(id=uuid4().hex, engine=self.revision, mode="live", status="queued",
+        run = dict(id=run_id or uuid4().hex, engine=self.revision, mode="live", status="queued",
                    requirement=frozen["requirement"], bundle=deepcopy(frozen), budget=limits,
                    finishing_budget=freeze_policy(limits),
                    created_at=now(), updated_at=now(), applied=False,
@@ -83,7 +101,7 @@ class AutonomousEngine:
                                       contract_retries=0, in_flight=0, reserved_tokens=0))
         run["bundle_sha256"] = hashlib.sha256(json.dumps(frozen, ensure_ascii=False,
                                                          sort_keys=True).encode()).hexdigest()
-        self.store.create_run(run)
+        self._persist_new_run(run)
         self.store.event(run["id"], "created", "建立独立的动态编排运行", data={
             "engine": self.revision, "bundle_sha256": run["bundle_sha256"],
             "provenance": frozen["provenance"], "budget": limits})
@@ -91,12 +109,12 @@ class AutonomousEngine:
             self._snapshot_implementation(run['id'])
         return run
 
-    def create_run_from_requirement(self, requirement, budget=None):
+    def create_run_from_requirement(self, requirement, budget=None, *, run_id=None, project_fields=None):
         """Persist the user's request before any paid preparation call is sent."""
         if not isinstance(requirement, str) or not 1 <= len(requirement.strip()) <= 8000:
             raise ValueError("需求必须为 1 至 8000 字符")
         limits = budget_config(budget)
-        run = dict(id=uuid4().hex, engine=self.revision, mode="live", status="queued",
+        run = dict(id=run_id or uuid4().hex, engine=self.revision, mode="live", status="queued",
                    requirement=requirement.strip(), bundle=None, bundle_sha256=None, budget=limits,
                    finishing_budget=freeze_policy(limits),
                    created_at=now(), updated_at=now(), applied=False,
@@ -109,7 +127,9 @@ class AutonomousEngine:
                    quality_reviews=[], quality_review=None,
                    model_metrics=dict(model_calls=0, tokens=0, metrics_complete=True,
                                       contract_retries=0, in_flight=0, reserved_tokens=0))
-        self.store.create_run(run)
+        if project_fields is not None:
+            run.update(project_fields)
+        self._persist_new_run(run)
         self.store.event(run["id"], "created", "已保存需求，等待真实模型整理接口与验收",
                          data={"engine": self.revision, "input_origin": "requirement",
                                "acceptance_origin": "model_generated", "budget": limits})
@@ -120,7 +140,7 @@ class AutonomousEngine:
             self.store.event(run["id"], "error", "实现快照保存失败，未发送模型请求")
         return self.store.run(run["id"])
 
-    def create_run_from_project(self, requirement, revision, budget=None, profiles=None, knowledge=None):
+    def create_run_from_project(self, requirement, revision, budget=None, profiles=None, knowledge=None, *, run_id=None):
         """Freeze a selected project revision and versioned reference configuration."""
         if not isinstance(revision, dict) or not {"id", "project_id", "number", "files", "source_sha256"} <= set(revision):
             raise ValueError("Project revision needs id,project_id,number,files,source_sha256")
@@ -142,12 +162,15 @@ class AutonomousEngine:
         if frozen.get('web') is not None:
             frozen['web'] = validate_web_config(frozen['web'], files)
         profile_snapshot, knowledge_snapshot = freeze_configuration(profiles, knowledge)
-        run = self.create_run_from_requirement(requirement, budget)
         configuration_sha256 = canonical_sha256({"profiles": profile_snapshot, "knowledge": knowledge_snapshot})
-        self._save(run["id"], project_context=frozen, project_id=frozen["project_id"], base_revision_id=frozen["id"],
-                   profile_snapshot=profile_snapshot, knowledge_snapshot=knowledge_snapshot,
-                   configuration_sha256=configuration_sha256, candidate_origin="imported_baseline",
-                   summary="已冻结项目版本与配置，准备按现有源码实施需求")
+        maintenance = (self.maintainer_suites.freeze(frozen) if self.maintainer_suites is not None
+                       else {"required": False})
+        run = self.create_run_from_requirement(requirement, budget, run_id=run_id, project_fields=dict(
+            project_context=frozen, project_id=frozen["project_id"], base_revision_id=frozen["id"],
+            profile_snapshot=profile_snapshot, knowledge_snapshot=knowledge_snapshot,
+            configuration_sha256=configuration_sha256, verification_policy=maintenance,
+            candidate_origin="imported_baseline",
+            summary="已冻结项目版本与配置，准备按现有源码实施需求"))
         self.store.event(run["id"], "project_revision_frozen", "已冻结项目基线、Agent配置和知识资料",
                          data={"project_id": frozen["project_id"], "revision_id": frozen["id"], "number": frozen["number"],
                                "source_sha256": frozen["source_sha256"], "configuration_sha256": configuration_sha256,
@@ -156,6 +179,14 @@ class AutonomousEngine:
                                **({'web_runtime_sha256': web_runtime_sha256(frozen['web']),
                                    'dependency_id': frozen['web']['dependency_id']} if frozen.get('web') else {})})
         return self.store.run(run["id"])
+
+    def _persist_new_run(self, run):
+        lease = self.admission.get(run["id"])
+        if lease:
+            run["admission"] = {**lease.receipt(), "execution_started": False}
+        self.store.create_run(run)
+        if lease:
+            self.store.event(run["id"], "admission_acquired", "已占用动态运行槽位", data=lease.receipt())
 
     def _snapshot_implementation(self, run_id):
         root, base = self.runtime.root, self.runtime._run_dir(run_id)
@@ -179,31 +210,200 @@ class AutonomousEngine:
             self.tasks[run_id] = asyncio.create_task(self.execute(run_id))
         return self.tasks[run_id]
 
+    def submit_admitted(self, entry, create, persist_intent=None):
+        # There is no await between reserving a slot and registering an owner.
+        # The project caller retains its own lock through the intent commit.
+        try:
+            lease = self.admission.acquire(entry)
+        except AdmissionUnavailable as exc:
+            LOGGER.info("Dynamic admission rejected: %s (entry=%s active=%d)", exc.reason, entry, exc.active)
+            raise
+        try:
+            run = create(lease.run_id)
+            if persist_intent is not None:
+                persist_intent(lease.run_id)
+            task = self.start(lease.run_id)
+            if not isinstance(task, asyncio.Task):
+                raise TypeError("Dynamic start must register an execution task")
+            self.tasks[lease.run_id] = task
+            task.add_done_callback(lambda finished: self._execution_done(lease, finished))
+        except BaseException:
+            try:
+                persisted = self.store.run(lease.run_id) is not None
+            except Exception:
+                # The write may have committed before the error was reported.
+                persisted = True
+            if persisted:
+                self._queue_finalizer(lease.run_id, lease, start_failed=True)
+            else:
+                self.admission.release(lease)
+            raise
+        return run
+
+    def _execution_done(self, lease, task):
+        error = None if task.cancelled() else task.exception()
+        if self.admission.get(lease.run_id) == lease:
+            self._queue_finalizer(lease.run_id, lease, start_failed=error is not None)
+
+    async def close(self):
+        self.admission.close()
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._drain())
+        await asyncio.shield(self._close_task)
+
+    async def _drain(self):
+        active = [task for task in self.tasks.values() if not task.done()]
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        # The done callbacks are registered before the gather callbacks.
+        await asyncio.gather(*tuple(self.finalizers.values()), return_exceptions=True)
+        await self.reconcile_validation_containers("shutdown")
+
+    async def reconcile_validation_containers(self, phase):
+        reconcile = getattr(self.sandbox, "reconcile_validation_containers", None)
+        if reconcile is not None:
+            outcome = await reconcile(phase)
+            if outcome and outcome["status"] == "unknown":
+                LOGGER.warning("Validation container cleanup unconfirmed during %s: %s", phase, outcome["reason"])
+
     def _save(self, run_id, **fields):
         return self.store.update_run(run_id, **fields)
 
-    def recover_interrupted(self):
+    def recover_interrupted(self, project_intents=None):
         """A process restart cannot establish remote completion; never replay it."""
         with self.store.connect() as db:
             runs = [json.loads(row[0]) for row in db.execute("SELECT body FROM runs")]
         for run in runs:
-            if run.get("engine") != self.revision or run["status"] not in ("queued", "running"):
+            if (run.get("engine") != self.revision or run["status"] not in ACTIVE_RUN_STATES
+                    or self._stored_admission(run) is not None):
                 continue
             graph = deepcopy(run["task_graph"])
             for task in graph:
                 if task["status"] == "running":
                     task.update(status="failed", error="Process interrupted; completion unconfirmed", finished_at=now())
                     self.store.step(run["id"], task)
-            metrics = deepcopy(run["model_metrics"])
-            previous = deepcopy(metrics)
-            if metrics.get("in_flight", 0):
-                metrics["budget_tokens"] = metrics.get("budget_tokens", 0) + metrics.get("reserved_tokens", 0)
-                metrics["unknown_usage_calls"] = metrics.get("unknown_usage_calls", 0) + metrics["in_flight"]
-                metrics.update(in_flight=0, reserved_tokens=0, metrics_complete=False)
+            previous = run["model_metrics"]
+            metrics = self._settle_interrupted_metrics(previous)
+            admission = run.get("admission")
+            started = admission.get("execution_started") if isinstance(admission, dict) else None
+            unsent = started is False and not metrics.get("model_calls", 0)
+            data = {"metrics_before": previous, "metrics_after": metrics,
+                    "model_request_state": "not_sent" if unsent else "completion_unknown"}
+            if run.get("project_id") and project_intents is not None:
+                data["project_intent"] = "committed" if run["id"] in project_intents else "missing"
+            summary = ("进程中断，本次运行尚未发送模型请求；记录已保留。"
+                       if unsent else "进程中断，未确认远端请求是否完成；证据已保留，不自动重放。需新建运行。")
             self._save(run["id"], status="blocked", task_graph=graph, model_metrics=metrics,
-                       summary="进程中断，未确认远端请求是否完成；证据已保留，不自动重放。需新建运行。")
+                       summary=summary)
             self.store.event(run["id"], "interrupted_recovery", "恢复运行记录，未重新发送请求",
-                             data={"metrics_before": previous, "metrics_after": metrics})
+                             data=data)
+
+    @staticmethod
+    def _settle_interrupted_metrics(previous):
+        metrics = deepcopy(previous)
+        if metrics.get("in_flight", 0) or metrics.get("reserved_tokens", 0):
+            metrics["budget_tokens"] = metrics.get("budget_tokens", 0) + metrics.get("reserved_tokens", 0)
+            metrics["unknown_usage_calls"] = metrics.get("unknown_usage_calls", 0) + metrics.get("in_flight", 0)
+            metrics.update(in_flight=0, reserved_tokens=0, metrics_complete=False)
+        return metrics
+
+    @staticmethod
+    def _stored_admission(run):
+        receipt = run.get("admission")
+        if (isinstance(receipt, dict) and receipt.get("run_id") == run["id"]
+                and all(isinstance(receipt.get(key), str) and receipt[key] for key in LEASE_FIELDS)):
+            return receipt
+        return None
+
+    def recover_admitted(self, project_intents):
+        """Seal interrupted leases using stored evidence after version recovery."""
+        with self.store.connect() as db:
+            runs = [json.loads(row[0]) for row in db.execute("SELECT body FROM runs")]
+        for run in runs:
+            receipt = self._stored_admission(run)
+            if (run.get("engine") == self.revision and receipt is not None
+                    and receipt["generation"] != self.admission.generation):
+                self._seal_run(run["id"], receipt, project_intents=project_intents)
+
+    @staticmethod
+    def _end_interrupted_steps(run, steps, events):
+        graph = {task["id"]: task for task in run["task_graph"]}
+        saved = {step["id"]: step for step in steps}
+        interruptions = {event["node_id"]: event["data"] for event in events if event["type"] == "task_interrupted"}
+        updates, notices = [], []
+        for node_id in dict.fromkeys([*graph, *saved]):
+            task, step = graph.get(node_id, {}), saved.get(node_id, {})
+            task_running, step_running = task.get("status") == "running", step.get("status") == "running"
+            if not (task_running or step_running):
+                continue
+            terminal = next((item for item in (step, task, interruptions.get(node_id, {}))
+                             if item.get("status") in ("failed", "succeeded", "cancelled")), None)
+            if terminal is None:
+                terminal = {"status": "failed", "error": INTERRUPTED_STEP, "finished_at": now()}
+            settled = {**task, **step, **terminal}
+            if task and (task_running or task["status"] == "pending"):
+                graph[node_id] = settled
+            if step_running or not step:
+                updates.append(settled)
+            if settled.get("error") == INTERRUPTED_STEP and node_id not in interruptions:
+                notices.append(dict(type="task_interrupted", message="子任务未获完成确认",
+                                    node_id=node_id, data=settled))
+        return list(graph.values()), updates, notices
+
+    def _seal_run(self, run_id, receipt, *, duration=None, project_intents=None):
+        recovering = receipt is not None and project_intents is not None
+
+        def plan(run, steps, events):
+            if receipt is not None:
+                persisted = self._stored_admission(run)
+                if persisted is None or any(persisted[key] != receipt[key] for key in LEASE_FIELDS):
+                    if recovering:
+                        return {}, [], []
+                    raise RuntimeErrorSafe("Dynamic lease differs from the persisted admission identity")
+            has_terminal = any(event["type"] == "terminal" for event in events)
+            has_release = receipt is None or any(
+                event["type"] == "admission_released"
+                and all(event["data"].get(key) == receipt[key] for key in LEASE_FIELDS) for event in events)
+            graph, updated_steps, notices = self._end_interrupted_steps(run, steps, events)
+            previous_metrics = run["model_metrics"]
+            metrics = self._settle_interrupted_metrics(previous_metrics)
+            fields = {}
+            if graph != run["task_graph"]:
+                fields["task_graph"] = graph
+            if metrics != previous_metrics:
+                fields["model_metrics"] = metrics
+            if duration is not None and "duration_seconds" not in run:
+                fields["duration_seconds"] = duration
+            if recovering:
+                was_active = run["status"] in ACTIVE_RUN_STATES
+                unsent = persisted.get("execution_started") is False and not metrics.get("model_calls", 0)
+                if was_active:
+                    fields.update(status="blocked", summary=(
+                        "进程中断，本次运行尚未发送模型请求；记录已保留。" if unsent
+                        else "进程中断，未确认远端请求是否完成；证据已保留，不自动重放。需新建运行。"))
+                if not has_terminal or fields or updated_steps:
+                    detail = {"metrics_before": previous_metrics, "metrics_after": metrics,
+                              "model_request_state": "not_sent" if unsent else "completion_unknown",
+                              "business_status_before": run["status"], "business_already_terminal": not was_active,
+                              **{key: receipt[key] for key in LEASE_FIELDS}}
+                    if run.get("project_id"):
+                        detail["project_intent"] = "committed" if run_id in project_intents else "missing"
+                    notices.append(dict(type="interrupted_recovery",
+                                        message="补齐前代运行收尾，未重新发送请求", data=detail))
+            if not has_terminal:
+                notices.append(dict(type="terminal", message="动态编排运行结束", data={
+                    "status": fields.get("status", run["status"]), "summary": fields.get("summary", run["summary"]),
+                    "publication": run.get("publication")}))
+            if not has_release:
+                data = {**receipt, "active": self.admission.active - int(not recovering)}
+                data.pop("execution_started", None)
+                if recovering:
+                    data.update(recovered=True, prior_generation_expired=True)
+                notices.append(dict(type="admission_released", message="释放动态运行槽位", data=data))
+            return fields, updated_steps, notices
+
+        self.store.commit_run_evidence(run_id, plan)
 
     async def _context(self, run_id):
         run = self.store.run(run_id)
@@ -220,6 +420,8 @@ class AutonomousEngine:
                     project_actions={"edit": run.get("project_context") is not None,
                                      "tools": ["read_file", "search_project", "http_request" if (run.get('project_context') or {}).get('web') else "run_application"]
                                      if run.get("project_context") is not None and callable(self.project_tool_callback) else []},
+                    **({"repair": self._repair_context(run["repair"])}
+                       if run.get("repair", {}).get("status") in ("pending", "editing") else {}),
                     candidate_hash=await self.sandbox.fingerprint(run_id))
 
     async def _prepare_requirement(self, run_id):
@@ -293,7 +495,7 @@ class AutonomousEngine:
         await self.sandbox.prepare(run_id, frozen)
         # A generated test suite must distinguish a scaffold from working code.
         # This is input validation, not a model-produced implementation failure.
-        await self._verify(run_id)
+        await self._verify(run_id, calibration=True)
         baseline = self.store.run(run_id)["verifications"][-1]
         valid_baseline = (baseline["status"] in ("passed", "failed") if revision is not None else baseline["status"] == "failed")
         if not valid_baseline or baseline.get("test_count", 0) < 3 or baseline.get("discovery_mismatch"):
@@ -305,29 +507,34 @@ class AutonomousEngine:
         self._save(run_id, summary="基线检查已记录，主 Agent 正在动态拆分任务")
         return True
 
-    async def _review_quality(self, run_id, fingerprint):
+    async def _review_quality(self, run_id, fingerprint, verification_context_sha256=None):
         """AI-generated tests cannot be the sole completion authority for chat runs."""
         run = self.store.run(run_id)
         reviews = run.get("quality_reviews", [])
-        existing = next((review for review in reversed(reviews) if review["candidate_hash"] == fingerprint), None)
+        existing = next((review for review in reversed(reviews) if review["candidate_hash"] == fingerprint
+                         and review.get("verification_context_sha256") == verification_context_sha256), None)
         if existing is not None:
             self._save(run_id, quality_review=existing,
                        feedback={"kind": "quality_review", "review": existing, "cached": True})
             if not existing["passed"]:
                 raise DecisionRejected("当前候选已被原需求语义审查拒绝；请修正或停止，不重复抽样审查同一候选。")
             return True
-        if len(reviews) >= 2:
-            raise ModelBudgetExceeded("最终语义审查最多覆盖两个不同候选；仍有问题时需要人工处理。")
+        max_reviews = 3 if verification_context_sha256 is not None else 2
+        if len(reviews) >= max_reviews:
+            limit = "三个" if verification_context_sha256 is not None else "两个"
+            raise ModelBudgetExceeded(f"最终语义审查最多覆盖{limit}不同候选；仍有问题时需要人工处理。")
         self._save(run_id, summary="Docker 测试通过，正在核查代码是否符合原始需求")
         self.store.event(run_id, "quality_review_started", "测试通过后继续核查原始需求，不以测试结果代替语义正确性",
                          data={"candidate_hash": fingerprint})
         context = await self._context(run_id)
-        context.update(specification=run["intake"].get("specification"),
-                       assumptions=run["intake"].get("assumptions", []),
+        context.update(specification=run.get("intake", {}).get("specification"),
+                       assumptions=run.get("intake", {}).get("assumptions", []),
                        frozen_acceptance=run["bundle"]["acceptance"])
         review = validate_review(await self.model.review_final(self.store.run(run_id), context))
         record = {**review, "candidate_hash": fingerprint, "index": len(reviews) + 1,
                   "origin": "model_semantic_review", "timestamp": now()}
+        if verification_context_sha256 is not None:
+            record["verification_context_sha256"] = verification_context_sha256
         web = run['bundle']['provenance'].get('web')
         if web:
             record['web_runtime_sha256'] = web_runtime_sha256(web)
@@ -336,6 +543,8 @@ class AutonomousEngine:
         self.store.event(run_id, "quality_review", "对照原始需求的语义审查已记录", data=record)
         if await self.sandbox.fingerprint(run_id) != fingerprint:
             self._save(run_id, verified_hash=None)
+            if verification_context_sha256 is not None:
+                return False  # The paired finish gate records the changed candidate after review.
             raise DecisionRejected("候选在语义审查期间变化，旧审查不能作为完成依据；请重新验收。")
         if not review["passed"]:
             self._save(run_id, summary="测试已通过，但原需求语义审查发现问题；主 Agent 将调整计划")
@@ -353,8 +562,12 @@ class AutonomousEngine:
         known = {t["id"] for t in graph}
         for task in additions:
             required = {"id", "title", "instructions", "depends_on", "write_paths"}
-            if not isinstance(task, dict) or not required <= set(task) or set(task) - required - {"profile_id"}:
+            if not isinstance(task, dict) or not required <= set(task) or set(task) - required - OPTIONAL_TASK_FIELDS:
                 raise DecisionRejected("Task fields must be id,title,instructions,depends_on,write_paths")
+            try:
+                validate_task_schedule(task)
+            except ValueError as exc:
+                raise DecisionRejected(str(exc)) from None
             selected_profile = None
             if "profile_id" in task:
                 if not isinstance(task["profile_id"], str):
@@ -373,8 +586,10 @@ class AutonomousEngine:
                     raise DecisionRejected(f"{key} must contain unique strings")
             for path in task["write_paths"]:
                 safe_path(path)
+            self._check_repair_scope(run, task["write_paths"])
             known.add(identity)
-            graph.append({**deepcopy(task), "status": "pending", "agent_id": "worker-" + uuid4().hex[:12],
+            graph.append({"priority": 0, "required_capabilities": [], **deepcopy(task),
+                          "status": "pending", "agent_id": "worker-" + uuid4().hex[:12],
                           **({"profile_version": selected_profile["version"], "profile_sha256": selected_profile["sha256"]} if selected_profile else {})})
         by_id = {t["id"]: t for t in graph}
         new_ids = {t["id"] for t in additions}
@@ -405,68 +620,396 @@ class AutonomousEngine:
         run = self.store.run(run_id)
         self._require_development(run)
         graph = deepcopy(run["task_graph"])
-        successful = {t["id"] for t in graph if t["status"] == "succeeded"}
-        chosen, owned = [], set()
-        for task in graph:
-            if task["status"] != "pending" or not set(task["depends_on"]) <= successful:
-                continue
-            if {path.casefold() for path in task["write_paths"]} & owned:
-                continue
-            chosen.append(task)
-            owned.update(path.casefold() for path in task["write_paths"])
-            if len(chosen) == run["budget"]["max_parallel"]:
-                break
+        wave = run.get("completed_dag_waves", 0) + 1
+        token_source = getattr(self.model, "profile_reserved_tokens", None)
+        profile_tokens = token_source() if callable(token_source) else None
+        schedule_graph, repair_deferred = [], []
+        for index, task in enumerate(graph):
+            if task["status"] == "pending" and not self._repair_paths_allowed(run, task["write_paths"]):
+                schedule_graph.append({**task, "status": "repair_scope"})
+                repair_deferred.append({"task_id": task["id"], "ready": False, "dependencies": task["depends_on"],
+                                        "graph_order": index, "outcome": "deferred", "reason": "repair_scope"})
+            else:
+                schedule_graph.append(task)
+        chosen, reservations, decisions = self.scheduler.reserve(run, schedule_graph, wave, profile_tokens)
+        decisions = sorted(decisions + repair_deferred, key=lambda item: item["graph_order"])
+        data = {"schema_version": 1, "run_id": run_id, "wave": wave, "strategy_version": STRATEGY_VERSION,
+                "token_load_scope": "profile" if profile_tokens is not None else "run_only", "decisions": decisions}
         if not chosen:
-            raise DecisionRejected("No ready tasks: cancel/replace failed dependencies or dispatch new tasks")
-        context = await self._context(run_id)
-        for task in chosen:
-            task.update(status="running", started_at=now())
-            self.store.step(run_id, task)
-        self._save(run_id, task_graph=graph)
-        self.store.event(run_id, "dispatch", "向本次任务创建的子 Agent 分配就绪任务",
-                         data={"tasks": [{"id": t["id"], "agent_id": t["agent_id"],
-                                          "write_paths": t["write_paths"]} for t in chosen]})
-        # Workers see the same frozen candidate. Only disjoint write sets share a wave.
-        results = await asyncio.gather(*(self.model.work(run, deepcopy(task), deepcopy(context))
-                                         for task in chosen), return_exceptions=True)
-        summaries = []
-        reserve_blocked = None
-        for task, result in zip(chosen, results):
-            try:
-                if isinstance(result, BaseException):
+            self.store.event(run_id, "schedule_decision", "本波暂无可派发任务", data=data)
+            reasons = ", ".join(f"{item['task_id']}:{item['reason']}" for item in decisions)
+            raise DecisionRejected("No ready tasks: cancel/replace failed dependencies or dispatch new tasks"
+                                   + (f" ({reasons})" if reasons else ""))
+        phase = "context"
+        result_write_fault = {}
+        try:
+            context = await self._context(run_id)
+            phase = "dispatch_persistence"
+            selected_at = now()
+            for task in chosen:
+                task.update(status="running", wave=wave, strategy_version=STRATEGY_VERSION, scheduled_at=selected_at)
+            data["tasks"] = [{"id": task["id"], "agent_id": task["agent_id"], "write_paths": task["write_paths"]}
+                             for task in chosen]
+            dispatch = dict(type="dispatch", message="向本次任务创建的子 Agent 分配就绪任务", data=data)
+            self.store.commit_run_evidence(run_id, lambda *_: ({"task_graph": graph}, chosen, [dispatch]))
+            phase = "worker_execution"
+            # Workers see the same frozen candidate; their independent scopes are occupied until result settlement.
+            results = await asyncio.gather(*(self._scheduled_work(run, task, context) for task in chosen),
+                                           return_exceptions=True)
+            for result in results:
+                if isinstance(result, asyncio.CancelledError):
                     raise result
-                patch = await self.sandbox.apply(run_id, result["files"], task["write_paths"])
-                task.update(status="succeeded", result={"summary": result["summary"],
-                            "changed_paths": sorted(result["files"]), "patch": patch})
-                if result["files"]:
-                    self._save(run_id, candidate_origin="natural_candidate" if run.get("project_context") else "model", verified_hash=None)
-            except asyncio.CancelledError:
-                raise
-            except SandboxIntegrityError as exc:
-                task.update(status="failed", error=str(exc), finished_at=now(), integrity_failure=True)
-                self.store.step(run_id, task)
-                self._save(run_id, task_graph=graph)
-                self.store.event(run_id, "integrity_failure", "候选完整性未获确认，停止运行", task["id"], task)
-                raise
-            except Exception as exc:
-                if isinstance(exc, FinishingBudgetReached):
-                    reserve_blocked = exc
-                # Safe transport exceptions never contain HTTP credentials/bodies.
-                message = str(exc) if isinstance(exc, (RuntimeErrorSafe, ValueError)) else type(exc).__name__
-                task.update(status="failed", error=message)
-            task["finished_at"] = now()
-            self.store.step(run_id, task)
-            self._save(run_id, task_graph=graph)
-            self.store.event(run_id, "task_result", "子 Agent 结果已保存", task["id"], deepcopy(task))
-            summaries.append({"id": task["id"], "status": task["status"],
-                              "result": task.get("result"), "error": task.get("error")})
-        self._save(run_id, task_graph=graph, feedback={"kind": "execution_results", "results": summaries})
-        self.store.snapshot(run_id, "wave", {"task_graph": graph,
-                            "candidate_hash": await self.sandbox.fingerprint(run_id)})
+            phase = "result_persistence"
+            reserve_blocked = await self._apply_wave_results(run, graph, chosen, results, wave,
+                                                            result_write_fault=result_write_fault)
+        except BaseException as exc:
+            try:
+                self._interrupt_wave(run_id, wave, chosen, phase, exc, result_write_fault)
+            except Exception as evidence_error:
+                # The finalizer reconciles any durable running steps if the immediate evidence write failed.
+                LOGGER.error("DAG wave interruption evidence failed: %s", type(evidence_error).__name__)
+            raise
+        finally:
+            self.scheduler.release(reservations)
         if reserve_blocked is not None:
             raise reserve_blocked
 
-    async def _verify(self, run_id):
+    async def _scheduled_work(self, run, task, context):
+        task["started_at"] = now()
+        try:
+            return await self.model.work(run, deepcopy(task), deepcopy(context))
+        finally:
+            task["worker_finished_at"] = now()
+
+    def _interrupt_wave(self, run_id, wave, chosen, phase, exc, result_write_fault):
+        data = {"schema_version": 1, "run_id": run_id, "wave": wave, "strategy_version": STRATEGY_VERSION,
+                "phase": phase, "error_type": type(exc).__name__, "task_ids": [task["id"] for task in chosen]}
+        active = {task["id"]: task for task in chosen}
+
+        def plan(run, _steps, events):
+            task_id = result_write_fault.get("task_id")
+            persisted = task_id is not None and any(
+                event["type"] in {"task_result", "integrity_failure"} and event["node_id"] == task_id
+                and event["data"].get("wave") == wave for event in events)
+            interruption_data = dict(data)
+            if task_id is not None:
+                interruption_data["result_receipt"] = {"task_id": task_id,
+                                                       "state": "confirmed" if persisted else "unconfirmed"}
+            interrupted = dict(type="wave_interrupted", message="调度批次中断，已停止提交本批剩余结果",
+                               data=interruption_data)
+            changes, notices = [], [interrupted]
+            graph = run["task_graph"]
+            uncertain_patch = False
+            for index, task in enumerate(graph):
+                if task["id"] not in active or task["status"] != "running" or task.get("wave") != wave:
+                    continue
+                observed = active[task["id"]]
+                timing = {key: observed[key] for key in ("started_at", "worker_finished_at") if key in observed}
+                settled = {**task, **timing, "status": "failed", "error": INTERRUPTED_STEP, "finished_at": now()}
+                message = "子任务未获完成确认"
+                if not persisted and task["id"] == task_id and (patch := result_write_fault.get("patch")):
+                    settled["patch_application"] = patch
+                    message = ("子任务补丁已写入候选，应用凭证未获确认" if patch["state"] == "applied_evidence_unconfirmed"
+                               else "子任务补丁已写入候选，结果回执未获确认")
+                    uncertain_patch = True
+                graph[index] = settled
+                changes.append(settled)
+                notices.append(dict(type="task_interrupted", node_id=task["id"], data=settled, message=message))
+            fields = {"task_graph": graph} if changes else {}
+            if phase == "result_persistence" and changes:
+                fields.update(verified_hash=None, verified_runtime_sha256=None)
+            if uncertain_patch:
+                fields["candidate_origin"] = "natural_candidate" if run.get("project_context") else "model"
+            return fields, changes, notices
+
+        self.store.commit_run_evidence(run_id, plan)
+
+    async def _apply_wave_results(self, run, graph, chosen, results, wave, *, result_write_fault=None):
+        run_id = run["id"]
+        summaries = []
+        reserve_blocked = None
+        for task, result in zip(chosen, results):
+            fields = {"task_graph": graph}
+            applied = None
+            try:
+                if isinstance(result, BaseException):
+                    raise result
+                current = self.store.run(run_id)
+                self._check_repair_scope(current, task["write_paths"])
+                self._check_repair_scope(current, result["files"])
+                patch = await self.sandbox.apply(run_id, result["files"], task["write_paths"])
+                if changed_files := patch.get("changed_files"):
+                    applied = {"state": "applied_result_unconfirmed", "files": changed_files,
+                               "candidate_sha256": patch["candidate_sha256"],
+                               "before_candidate_sha256": patch["before_sha256"]}
+                task.update(status="succeeded", result={"summary": result["summary"],
+                            "changed_paths": sorted(result["files"]), "patch": patch})
+                if result["files"]:
+                    fields.update(candidate_origin="natural_candidate" if run.get("project_context") else "model",
+                                  verified_hash=None)
+            except SandboxIntegrityError as exc:
+                task.update(status="failed", error=str(exc), finished_at=now(), integrity_failure=True)
+                fields.update(verified_hash=None, verified_runtime_sha256=None)
+                if isinstance(exc, SandboxApplyEvidenceError):
+                    applied = exc.patch_application
+                    task["patch_application"] = applied
+                    fields["candidate_origin"] = "natural_candidate" if run.get("project_context") else "model"
+                failure = dict(type="integrity_failure", message="候选完整性未获确认，停止运行", node_id=task["id"], data=task)
+                try:
+                    self.store.commit_run_evidence(run_id, lambda *_: (fields, [task], [failure]))
+                except (Exception, asyncio.CancelledError):
+                    if result_write_fault is not None:
+                        result_write_fault.update(task_id=task["id"], patch=applied)
+                    raise
+                raise
+            except DecisionRejected as exc:
+                task.update(status="failed", reason="repair_scope", error=str(exc))
+            except Exception as exc:
+                if isinstance(exc, FinishingBudgetReached):
+                    reserve_blocked = exc
+                    task["reason"] = "budget_reserved"
+                # Safe transport exceptions never contain HTTP credentials/bodies.
+                message = str(exc) if isinstance(exc, (RuntimeErrorSafe, ValueError)) else type(exc).__name__
+                task.update(status="failed", error=message)
+                if run.get("verification_policy", {}).get("required"):
+                    task["failure_category"] = self._failure_category(exc)
+            task["finished_at"] = now()
+            completed = dict(type="task_result", message="子 Agent 结果已保存", node_id=task["id"], data=task)
+            try:
+                self.store.commit_run_evidence(run_id, lambda *_: (fields, [task], [completed]))
+            except (Exception, asyncio.CancelledError):
+                if result_write_fault is not None:
+                    result_write_fault.update(task_id=task["id"], patch=applied)
+                raise
+            summaries.append({"id": task["id"], "status": task["status"],
+                              "result": task.get("result"), "error": task.get("error")})
+        self._save(run_id, task_graph=graph, completed_dag_waves=wave,
+                   feedback={"kind": "execution_results", "results": summaries})
+        self.store.snapshot(run_id, "wave", {"task_graph": graph,
+                            "candidate_hash": await self.sandbox.fingerprint(run_id)})
+        return reserve_blocked
+
+    def _gate_snapshot(self, run, candidate):
+        required = run.get("verification_policy", {"required": False})
+        index = len(run["verifications"])
+        sequence = next((item for item in reversed(run.get("verification_sequences", []))
+                         if isinstance(item, dict) and item.get("sequence") == index), {})
+        receipts = {}
+        ids = sequence.get("receipt_ids", {})
+        if required.get("required"):
+            try:
+                if self.maintainer_suites is None:
+                    raise VerificationEvidenceError("maintenance_policy_unavailable")
+                self.maintainer_suites.open_suite(required)
+            except VerificationEvidenceError as exc:
+                missing = completion_gate(run, candidate, {**required, "configuration_error": True}, {}, None)
+                return {**missing, "reason": str(exc), "receipt_ids": ids, "failure_category": "integrity_failure"}
+            try:
+                if not isinstance(ids, dict) or set(ids) - set(ROLES):
+                    raise VerificationEvidenceError("receipt_index_invalid")
+                for role in ROLES:
+                    if role in ids:
+                        receipts[role] = self.maintainer_suites.read_receipt(ids[role])
+            except VerificationEvidenceError:
+                missing = completion_gate(run, candidate, required, {}, None)
+                return {**missing, "reason": "receipt_unavailable",
+                        "failure_category": "evidence_mismatch"}
+        return completion_gate(run, candidate, required, receipts, run.get("quality_review"))
+
+    def _record_gate(self, run_id, stage, result):
+        self.store.event(run_id, "completion_gate", "已核对当前候选的完成条件",
+                         data={"stage": stage, **result})
+
+    @staticmethod
+    def _repair_context(repair):
+        return {key: repair[key] for key in ("template_id", "template_version", "failure_category",
+                                            "failed_receipt_id", "repair_round", "candidate_sha256", "actual",
+                                            "expected", "write_paths")}
+
+    def _stop_repair(self, run_id, repair, reason):
+        stopped = {**repair, "status": "stopped", "reason": reason}
+        self._save(run_id, status="needs_human", summary="修正已停止，保留候选与验收证据。", repair=stopped)
+        self.store.event(run_id, "repair_stopped", "修正停止，等待人工处理",
+                         data={**{key: stopped[key] for key in ("candidate_sha256", "repair_round") if key in stopped},
+                               "reason": reason})
+
+    def _offer_repair(self, run_id, gate, template, findings):
+        run = self.store.run(run_id)
+        policy = run["verification_policy"]
+        previous = run.get("repair", {})
+        failure_sha = gate["candidate_sha256"]
+        roles = gate.get("failed_roles", [])
+        identity = gate["receipt_ids"].get("maintainer" if "maintainer" in roles else "ai_frozen")
+        signature = digest({"category": gate["failure_category"], "findings": findings})
+        round_ = previous.get("repair_round", 0)
+        if run.get("finishing_state", {}).get("phase") == "finalizing":
+            self._stop_repair(run_id, previous, "budget_exhausted")
+            return
+        if round_ >= 2:
+            self._stop_repair(run_id, previous, "repair_limit")
+            return
+        seen = previous.get("rejected_candidates", [])
+        if failure_sha in seen:
+            self._stop_repair(run_id, previous, "candidate_repeated")
+            return
+        if previous.get("failure_signature") == signature:
+            self._stop_repair(run_id, previous, "failure_not_improved")
+            return
+        approved = self.maintainer_suites.approved_repair(policy)
+        if approved is None or (template == "repair_requirement" and not findings):
+            self._stop_repair(run_id, previous, "repair_not_approved")
+            return
+        repair = {"status": "pending", "repair_round": round_, "template_id": template, "template_version": 1,
+                  "candidate_sha256": failure_sha, "failure_category": gate["failure_category"],
+                  "failed_receipt_id": identity, "failure_signature": signature,
+                  "rejected_candidates": [*seen, failure_sha], **approved}
+        self._save(run_id, repair=repair, feedback={"kind": "repair", **self._repair_context(repair)})
+        self.store.event(run_id, "repair_feedback", "已提供经批准的最小修正说明", data=self._repair_context(repair))
+
+    @staticmethod
+    def _repair_paths_allowed(run, paths):
+        repair = run.get("repair", {})
+        return repair.get("status") not in ("pending", "editing") or set(paths) <= set(repair["write_paths"])
+
+    def _check_repair_scope(self, run, paths):
+        if not self._repair_paths_allowed(run, paths):
+            raise DecisionRejected("Repair may edit only the approved candidate paths.")
+
+    async def _advance_repair(self, run_id):
+        run = self.store.run(run_id)
+        repair = run.get("repair", {})
+        if repair.get("status") not in ("pending", "editing") or run["status"] != "running":
+            return
+        current = await self.sandbox.fingerprint(run_id)
+        if current == repair["candidate_sha256"]:
+            self._stop_repair(run_id, repair, "candidate_repeated" if repair["status"] == "editing"
+                              else "candidate_unchanged")
+            return
+        if current in repair["rejected_candidates"]:
+            self._stop_repair(run_id, repair, "candidate_repeated")
+            return
+        if repair["status"] == "pending":
+            changed = {**repair, "status": "editing", "repair_round": repair["repair_round"] + 1}
+            self._save(run_id, repair=changed)
+            self.store.event(run_id, "repair_candidate", "已开始一个候选修正轮次",
+                             data={**self._repair_context(changed), "after_candidate_sha256": current})
+
+    async def assess_completion(self, run_id, *, files=None, stage=None):
+        """Check persisted receipts against the current bytes before completion or publication."""
+        run = self.store.run(run_id)
+        policy = run.get("verification_policy", {"required": False})
+        current_sha = canonical_sha256(files) if files is not None else await self.sandbox.fingerprint(run_id)
+        web = (run.get("bundle") or {}).get("provenance", {}).get("web")
+        candidate = {"candidate_sha256": current_sha}
+        if web:
+            candidate["web_runtime_sha256"] = web_runtime_sha256(web)
+        if policy.get("required") and not policy.get("configuration_error"):
+            try:
+                candidate = await self.sandbox.validation_identity(run_id, policy["image"])
+            except (VerificationEvidenceError, RuntimeErrorSafe, OSError, ValueError):
+                result = {**completion_gate(run, candidate, {**policy, "configuration_error": True}, {}, None),
+                          "reason": "verification_environment_unavailable", "failure_category": "environment_failure"}
+            else:
+                result = self._gate_snapshot(run, candidate)
+                if candidate["candidate_sha256"] != current_sha:
+                    result.update(status="blocked", reason="candidate_changed", failure_category="evidence_mismatch")
+        else:
+            result = self._gate_snapshot(run, candidate)
+        if files is not None and current_sha != await self.sandbox.fingerprint(run_id):
+            result.update(status="blocked", reason="candidate_changed", failure_category="evidence_mismatch")
+        if policy.get("required") and stage:
+            self._record_gate(run_id, stage, result)
+        return result, candidate
+
+    async def _verify_paired(self, run, scope, calibration):
+        run_id, sequence = run["id"], scope["index"]
+        policy = run["verification_policy"]
+        self._save(run_id, verified_hash=None, verified_runtime_sha256=None)
+        if self.maintainer_suites is None:
+            raise VerificationEvidenceError("maintenance_policy_unavailable")
+        suite = self.maintainer_suites.open_suite(policy)
+        try:
+            candidate = await self.sandbox.validation_identity(run_id, policy["image"])
+        except (RuntimeErrorSafe, OSError, ValueError):
+            raise VerificationEvidenceError("verification_environment_unavailable") from None
+        if (candidate["candidate_sha256"] != scope["candidate_hash"] or
+                policy["runner_sha256"] != candidate["runner_sha256"] or environment_of(policy) != environment_of(candidate)):
+            raise VerificationEvidenceError("maintenance_environment_mismatch")
+        repair = run.get("repair") or {}
+        if not calibration and repair.get("status") == "pending" and repair["candidate_sha256"] == scope["candidate_hash"]:
+            self._stop_repair(run_id, repair, "candidate_unchanged")
+            return
+        summaries, ids = {}, {}
+        window = {"role": None, "reason": "not_executed"}
+        try:
+            for role in ROLES:
+                window.update(role=role, reason="environment_failure")
+                expected = expected_envelope(run, candidate, policy, role, sequence)
+                nonce = uuid4().hex
+
+                def save_private(raw):
+                    return self.maintainer_suites.save_raw(expected, nonce, raw)
+
+                left = self._seconds_left(run_id)
+                if left is not None and left <= 1:
+                    identity = save_private({"status": "not_executed", "container_invoked": False})
+                else:
+                    try:
+                        identity = await self.sandbox.test(
+                            run_id, verification_role=role, suite_directory=suite if role == "maintainer" else None,
+                            frozen_image=policy["image"], nonce=nonce,
+                            command_timeout=min(40, left - 1) if left is not None else 40, save_private=save_private)
+                    except asyncio.CancelledError as exc:
+                        window["reason"] = "cancelled"
+                        if isinstance(exc, VerificationCancelled) and exc.receipt_id:
+                            ids[role] = exc.receipt_id
+                            summaries[role] = public_receipt(self.maintainer_suites.read_receipt(exc.receipt_id), expected)
+                        raise
+                    except Exception:
+                        # The original result and failure details belong to the executor's private sink.
+                        raise VerificationEvidenceError("verification_execution_failed") from None
+                summaries[role] = public_receipt(self.maintainer_suites.read_receipt(identity), expected)
+                ids[role] = identity
+                if left is not None and left <= 1:
+                    window["reason"] = "budget_exhausted"
+        finally:
+            for role in ROLES:
+                if role not in summaries:
+                    reason = window["reason"] if role == window["role"] else "not_executed"
+                    summaries[role] = {**expected_envelope(run, candidate, policy, role, sequence),
+                                       "receipt_id": None, "status": "not_executed",
+                                       "container_invoked": False, "test_count": 0, "reason": reason}
+            sequence_record = {"sequence": sequence, "candidate_sha256": scope["candidate_hash"],
+                               "receipt_ids": ids}
+            ai = {**scope, **summaries["ai_frozen"], "timestamp": now()}
+            self._save(run_id, verifications=run["verifications"] + [ai],
+                       verification_sequences=run.get("verification_sequences", []) + [sequence_record],
+                       feedback={"kind": "verification", "result": ai})
+            for role in ROLES:
+                self.store.event(run_id, "verification", "已记录本序次的验收角色",
+                                 data={**scope, **summaries[role]})
+        gate, _ = await self.assess_completion(run_id, stage="verification")
+        if gate["reason"] in ("passed", "semantic_review_missing", "semantic_review_rejected"):
+            fields = {"verified_hash": scope["candidate_hash"]}
+            if "web_runtime_sha256" in candidate:
+                fields["verified_runtime_sha256"] = candidate["web_runtime_sha256"]
+            self._save(run_id, **fields)
+            if repair.get("status") == "editing":
+                self._save(run_id, repair={**repair, "status": "verified"})
+            return
+        if gate["failure_category"] == "business_assertion":
+            if not calibration:
+                counts = [{**{key: summaries[role].get(key) for key in ("failures", "errors")},
+                           "role": role} for role in gate["failed_roles"]]
+                self._offer_repair(run_id, gate, "repair_assertion", counts)
+            return
+        if calibration and gate["reason"] == "suite_execution_error":
+            return
+        if gate["failure_category"] == "budget_exhausted":
+            raise ModelBudgetExceeded("双套件当前墙钟余额不足，未完成验收")
+        raise VerificationEvidenceError(gate["reason"])
+
+    async def _verify(self, run_id, *, calibration=False):
         run = self.store.run(run_id)
         if len(run["verifications"]) >= run["budget"]["max_verifications"]:
             raise ModelBudgetExceeded("Independent verification budget exhausted")
@@ -487,15 +1030,21 @@ class AutonomousEngine:
                          data={**scope, "stage": "preparing", "container_confirmed": False})
         interruption_reason = "exception"
         try:
+            if run.get("verification_policy", {}).get("required"):
+                await self._verify_paired(run, scope, calibration)
+                return
             result = await self.sandbox.test(run_id)
             after = await self.sandbox.fingerprint(run_id)
             if before != after:
                 interruption_reason = "candidate_changed"
                 raise RuntimeErrorSafe("Candidate changed during independent verification")
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            cleanup = {}
+            if isinstance(exc, VerificationCancelled) and not run.get("verification_policy", {}).get("required"):
+                cleanup = {"cleanup": exc.cleanup, "result_record": exc.result_record}
             self.store.event(run_id, "verification_interrupted", "验收被取消，未获得可用于完成判定的完整回执",
                              data={**scope, "stage": "interrupted", "status": "blocked",
-                                   "reason": "cancelled", "completion_unknown": True})
+                                   "reason": "cancelled", "completion_unknown": True, **cleanup})
             raise
         except Exception as exc:
             self.store.event(run_id, "verification_interrupted", "验收异常中断，未获得可用于完成判定的完整回执",
@@ -561,19 +1110,35 @@ class AutonomousEngine:
         elif action == "finish":
             if any(t["status"] in ("pending", "running") for t in run["task_graph"]):
                 raise DecisionRejected("Pending tasks must be completed or explicitly cancelled before finishing")
-            fingerprint = await self.sandbox.fingerprint(run_id)
-            if not run["verified_hash"] or fingerprint != run["verified_hash"]:
-                raise DecisionRejected("Finish requires current candidate to pass independent Docker verification")
-            web = run['bundle']['provenance'].get('web')
-            if web and run.get('verified_runtime_sha256') != web_runtime_sha256(web):
-                raise DecisionRejected('Finish requires verification of the current frozen Web dependency runtime')
-            if run.get("intake") and not await self._review_quality(run_id, fingerprint):
-                return
-            self._save(run_id, status="succeeded", summary=decision["summary"])
+            await self._finish(run, decision["summary"])
         elif action == "stop":
             self._save(run_id, status="needs_human", summary=decision["summary"])
         else:
             raise DecisionRejected("Unknown controller action")
+        if action in ("edit", "dispatch", "continue"):
+            await self._advance_repair(run_id)
+
+    async def _finish(self, run, summary):
+        run_id = run["id"]
+        policy = run.get("verification_policy", {"required": False})
+        gate, candidate = await self.assess_completion(run_id, stage="before_review")
+        if gate["status"] == "needs_review":
+            context = verification_context(candidate, policy) if policy.get("required") else None
+            await self._review_quality(run_id, candidate["candidate_sha256"], context)
+            gate, _ = await self.assess_completion(run_id, stage="after_review")
+        if gate["status"] == "passed":
+            self._save(run_id, status="succeeded", summary=summary, verified_hash=gate["candidate_sha256"])
+        elif gate["reason"] == "semantic_review_rejected":
+            if policy.get("required"):
+                review = self.store.run(run_id).get("quality_review") or {}
+                self._offer_repair(run_id, gate, "repair_requirement", review.get("issues", []))
+            elif gate["reason"] == "semantic_review_rejected" and run.get("quality_review"):
+                raise DecisionRejected("当前候选已被原需求语义审查拒绝；请修正或停止，不重复抽样审查同一候选。")
+        elif gate["reason"] == "web_runtime_mismatch":
+            raise DecisionRejected("Finish requires verification of the current frozen Web dependency runtime")
+        else:
+            raise DecisionRejected("Finish requires current candidate to pass independent Docker verification"
+                                   + (f": {gate['reason']}" if policy.get("required") else ""))
 
     async def _main_edit(self, run, decision):
         self._require_development(self.store.run(run["id"]))
@@ -587,6 +1152,7 @@ class AutonomousEngine:
                 safe_path(path)
         except (RuntimeErrorSafe, ValueError) as exc:
             raise DecisionRejected(str(exc)) from None
+        self._check_repair_scope(run, files)
         original = await self.sandbox.read(run["id"])
         try:
             _sources({**original, **files})
@@ -689,19 +1255,21 @@ class AutonomousEngine:
                 raise ModelBudgetExceeded("收尾预算不足以完成需求和冻结验收准备。")
             if any(task["status"] in ("pending", "running") for task in run["task_graph"]):
                 raise ModelBudgetExceeded("仍有未完成的委派任务，保留原状态并转人工处理。")
-            fingerprint = await self.sandbox.fingerprint(run_id)
-            if run.get("verified_hash") != fingerprint:
+            gate, candidate = await self.assess_completion(run_id, stage="budget")
+            fingerprint = candidate["candidate_sha256"]
+            if gate["status"] == "blocked" and gate["reason"] != "semantic_review_rejected":
                 previous = run["verifications"][-1] if run["verifications"] else None
                 if previous and previous.get("candidate_hash") == fingerprint and previous["status"] == "failed":
                     raise ModelBudgetExceeded("当前候选已验收失败；收尾阶段不重复相同验收或追加修复。")
+                if run.get("verification_policy", {}).get("required") and (
+                        gate["failure_category"] in ("integrity_failure", "requirement_gap", "business_assertion")
+                        or previous and previous.get("candidate_sha256") == fingerprint):
+                    raise ModelBudgetExceeded("收尾不会重复使用同一候选的失败或不完整回执。")
                 await self._verify(run_id)
-            current = self.store.run(run_id)
-            if current.get("verified_hash") != await self.sandbox.fingerprint(run_id):
-                raise ModelBudgetExceeded("收尾验收未通过，候选与失败证据已保留。")
             await self._action(run_id, {"action": "finish", "summary": "预算收尾完成：当前候选已通过冻结验收及所需语义审查。"})
             if self.store.run(run_id)["status"] != "succeeded":
                 raise ModelBudgetExceeded("收尾语义审查未通过，不能将测试通过当作需求完成。")
-        except SandboxIntegrityError:
+        except (SandboxIntegrityError, VerificationEvidenceError):
             raise
         except (ModelBudgetExceeded, DecisionRejected, RuntimeErrorSafe) as exc:
             self._save(run_id, status="needs_human", summary="预算收尾未完成：" + str(exc))
@@ -715,6 +1283,10 @@ class AutonomousEngine:
 
     async def _loop(self, run_id):
         run = self.store.run(run_id)
+        if run.get("verification_policy", {}).get("required"):
+            if self.maintainer_suites is None:
+                raise VerificationEvidenceError("maintenance_policy_unavailable")
+            self.maintainer_suites.open_suite(run["verification_policy"])
         if run.get("intake", {}).get("status") == "pending":
             if not await self._prepare_requirement(run_id):
                 return
@@ -722,7 +1294,7 @@ class AutonomousEngine:
         await self.sandbox.prepare(run_id, run["bundle"])
         if (run['bundle']['provenance'].get('web') and run['bundle']['provenance']['kind'] == 'seeded_defect'
                 and not run['verifications']):
-            await self._verify(run_id)
+            await self._verify(run_id, calibration=True)
             if self.store.run(run_id)['verifications'][-1]['status'] != 'failed':
                 self._save(run_id, status='needs_human', summary='预设 Web 缺陷未触发冻结验收失败，不能继续作为修正控制。')
                 return
@@ -756,22 +1328,36 @@ class AutonomousEngine:
             raise ValueError("Not an autonomous run")
         if run_id in self.running or run["status"] != "queued":
             return
+        lease = self.admission.get(run_id)
         self.running.add(run_id)
         started = time.monotonic()
-        self.deadlines[run_id] = started + run["budget"]["wall_seconds"]
-        self._save(run_id, status="running", summary="主 Agent 正在编排")
+        business = asyncio.create_task(self._execute_running(run, started))
         try:
+            await asyncio.shield(business)
+        except asyncio.CancelledError:
+            if not business.done():
+                business.cancel()
+            raise
+        finally:
+            finalizer = self._queue_finalizer(run_id, lease, business=business, started=started)
+            await asyncio.shield(finalizer)
+
+    async def _execute_running(self, run, started):
+        run_id = run["id"]
+        self.deadlines[run_id] = started + run["budget"]["wall_seconds"]
+        try:
+            fields = {"status": "running", "summary": "主 Agent 正在编排"}
+            if run.get("admission") is not None:
+                fields["admission"] = {**run["admission"], "execution_started": True}
+            self._save(run_id, **fields)
             configuration = (self.model.config(run["budget"]) if hasattr(self.model, "config")
                              else self.runtime.model_config())
             if configuration != run["model_config"]:
                 raise RuntimeErrorSafe("Frozen model configuration changed")
-            async with asyncio.timeout(run["budget"]["wall_seconds"]):
-                try:
-                    await self._loop(run_id)
-                except FinishingBudgetReached as exc:
-                    await self._finalize_budget(run_id, str(exc))
+            await self._run_with_deadline(run_id, run["budget"]["wall_seconds"])
         except (ModelBudgetExceeded, TimeoutError) as exc:
             self._save(run_id, status="needs_human", summary=str(exc) or "Run wall-time budget exhausted")
+            self._record_failure_category(run, exc)
             if self.store.run(run_id).get("finishing_state", {}).get("phase") == "finalizing":
                 self.store.event(run_id, "budget_finalization_stopped", "收尾触及原有总预算或硬时限，未宣称完成",
                                  data={"reason": str(exc) or "Run wall-time budget exhausted",
@@ -783,42 +1369,133 @@ class AutonomousEngine:
         except Exception as exc:
             summary = str(exc) if isinstance(exc, (RuntimeErrorSafe, ValueError)) else type(exc).__name__
             self._save(run_id, status="failed", summary=summary)
-        finally:
-            self.running.discard(run_id)
-            self.deadlines.pop(run_id, None)
+            self._record_failure_category(run, exc)
+
+    @staticmethod
+    def _failure_category(exc):
+        if isinstance(exc, (ModelBudgetExceeded, FinishingBudgetReached, TimeoutError)):
+            return "budget_exhausted"
+        if isinstance(exc, ModelProtocolError):
+            return "protocol_format"
+        if isinstance(exc, ModelTransportError):
+            return "provider_transport"
+        if isinstance(exc, SandboxIntegrityError):
+            return "integrity_failure"
+        if isinstance(exc, VerificationEvidenceError):
+            code = str(exc)
+            if code.startswith("maintenance_"):
+                return "integrity_failure"
+            if code.startswith("receipt_") or code == "candidate_changed":
+                return "evidence_mismatch"
+        return "environment_failure"
+
+    def _record_failure_category(self, run, exc):
+        if run.get("verification_policy", {}).get("required"):
+            self.store.event(run["id"], "failure_classified", "已记录停止类别",
+                             data={"failure_category": self._failure_category(exc), "error_type": type(exc).__name__})
+
+    async def _run_with_deadline(self, run_id, seconds):
+        async def main():
+            try:
+                await self._loop(run_id)
+            except FinishingBudgetReached as exc:
+                await self._finalize_budget(run_id, str(exc))
+
+        work = asyncio.create_task(main())
+        try:
+            async with asyncio.timeout(seconds):
+                await asyncio.shield(work)
+        except (TimeoutError, asyncio.CancelledError):
+            # A deadline and an application cancellation may overlap. Let the
+            # worker unwind exactly once and preserve its tool cleanup awaits.
+            if not work.done():
+                work.cancel()
+                settled = asyncio.gather(work, return_exceptions=True)
+                try:
+                    await asyncio.shield(settled)
+                except asyncio.CancelledError:
+                    await asyncio.shield(settled)
+                    raise
+            raise
+
+    def _queue_finalizer(self, run_id, lease, *, business=None, started=None, start_failed=False):
+        if run_id not in self.finalizers:
+            task = asyncio.create_task(self._finalize(run_id, lease, business, started, start_failed))
+            self.finalizers[run_id] = task
+            task.add_done_callback(self._report_finalizer_failure)
+        return self.finalizers[run_id]
+
+    @staticmethod
+    def _report_finalizer_failure(task):
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            LOGGER.error("Dynamic run finalization failed: %s", type(exc).__name__)
+
+    async def _finalize(self, run_id, lease, business, started, start_failed):
+        sealed = False
+        try:
+            if business is not None:
+                (result,) = await asyncio.gather(business, return_exceptions=True)
+                start_failed = start_failed or (isinstance(result, Exception))
+            self.scheduler.release_run(run_id)
+            run = self.store.run(run_id)
+            if run is None:
+                sealed = True
+                return
+            if run["status"] in ACTIVE_RUN_STATES:
+                status = "failed" if start_failed else "blocked"
+                summary = "运行启动失败，已保留记录" if start_failed else "运行被中断；保留证据，不自动重放模型调用"
+                self._save(run_id, status=status, summary=summary)
+            if lease and not run["admission"]["execution_started"]:
+                self.store.event(run_id, "execution_not_started", "运行未进入执行，未发送模型请求")
+            duration = round(time.monotonic() - started, 3) if started is not None else None
+
             if self.project_cleanup_callback is not None:
                 try:
-                    await self.project_cleanup_callback(run_id)
-                except Exception as exc:
-                    self.store.event(run_id, 'tool_cleanup_failed', '工具服务清理未确认，保留 TTL 清理和记录', data={'error_type': type(exc).__name__})
-            final_run = self.store.run(run_id)
-            interrupted = deepcopy(final_run["task_graph"])
-            for task in interrupted:
-                if task["status"] == "running":
-                    task.update(status="failed", error="Execution interrupted; completion unconfirmed", finished_at=now())
-                    self.store.step(run_id, task)
-                    self.store.event(run_id, "task_interrupted", "子任务未获完成确认", task["id"], task)
-            self._save(run_id, task_graph=interrupted)
-            self._save(run_id, duration_seconds=round(time.monotonic() - started, 3))
+                    async with asyncio.timeout(30):
+                        await self.project_cleanup_callback(run_id)
+                except (Exception, asyncio.CancelledError) as exc:
+                    self.store.event(run_id, "tool_cleanup_failed", "工具服务清理未确认，保留 TTL 清理和记录",
+                                     data={"error_type": type(exc).__name__, "completion_unknown": True})
             if self.completion_callback is not None:
                 try:
-                    publication = await self.completion_callback(run_id)
+                    async with asyncio.timeout(30):
+                        publication = await self.completion_callback(run_id)
                     if publication is not None:
                         self._save(run_id, publication=deepcopy(publication))
-                except Exception as exc:
+                except (Exception, asyncio.CancelledError) as exc:
                     message = str(exc) if isinstance(exc, (RuntimeErrorSafe, ValueError)) else type(exc).__name__
                     publication = {"status": "failed", "error": message, "candidate_preserved": True}
                     self._save(run_id, publication=publication)
                     self.store.event(run_id, "publication_failed", "项目版本发布失败；候选与验证证据已保留", data=publication)
-            self.store.event(run_id, "terminal", "动态编排运行结束", data={
-                "status": self.store.run(run_id)["status"], "summary": self.store.run(run_id)["summary"],
-                "publication": self.store.run(run_id).get("publication")})
-            if final_run.get("intake"):
+
+            if self.request_completion_callback is not None and run.get("project_id"):
+                try:
+                    async with asyncio.timeout(30):
+                        await self.request_completion_callback(run_id)
+                except (Exception, asyncio.CancelledError) as exc:
+                    self.store.event(run_id, "request_completion_failed", "项目意图终态未确认，保留记录供恢复",
+                                     data={"error_type": type(exc).__name__, "completion_unknown": True,
+                                           **({key: value for key, value in lease.receipt().items()
+                                               if key in LEASE_FIELDS} if lease else {})})
+                    if lease:
+                        # Withhold the terminal receipt and slot until the project
+                        # intent commits. Startup can retry without publishing again.
+                        raise
+            self._seal_run(run_id, lease.receipt() if lease else None, duration=duration)
+            sealed = True
+            if run.get("intake"):
                 try:
                     (self.runtime._run_dir(run_id) / "evidence.json").write_text(
                         json.dumps(self.export(run_id), ensure_ascii=False, indent=2), encoding="utf-8")
                 except (OSError, RuntimeErrorSafe):
                     self.store.event(run_id, "export_error", "最终文件导出失败；SQLite 记录仍保留")
+        finally:
+            self.running.discard(run_id)
+            self.deadlines.pop(run_id, None)
+            if sealed or lease is None:
+                self.finalizers.pop(run_id, None)
+            if lease and sealed:
+                self.admission.release(lease)
 
     def export(self, run_id):
         return {"run": self.store.run(run_id), "events": self.store.events(run_id),
