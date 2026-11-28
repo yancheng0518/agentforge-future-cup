@@ -1,0 +1,246 @@
+{
+  "tasks": [
+    {
+      "id": "AF-N0-FOUNDATION",
+      "title": "新版计量、候选冻结与独立验收绑定",
+      "owner": "finals-developer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [],
+      "write_paths": [
+        "backend/agentforge/runtime.py",
+        "backend/agentforge/autonomous_model.py",
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/freeze"
+      ],
+      "acceptance": [
+        "冻结运行时、预算、镜像和出站身份",
+        "维护者用例在首次请求前绑定",
+        "逐笔响应身份和真实出站可复算"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N0-MATRIX",
+      "title": "新版评测清单与同版评测入口",
+      "owner": "finals-architect",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [],
+      "write_paths": [
+        "scripts/evaluate_rebaseline.py",
+        "benchmarks/autonomous/rebaseline"
+      ],
+      "acceptance": [
+        "69 个计划单元逐槽登记",
+        "固定图同版对照和正常项目入口分离",
+        "公开 fixture 和私有验收分开"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N1-OFFLINE",
+      "title": "独立零模型回归和 Docker 验收",
+      "owner": "finals-qa-lead",
+      "reviewer": "finals-architect",
+      "depends_on": [
+        "AF-N0-FOUNDATION",
+        "AF-N0-MATRIX"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/qa/offline"
+      ],
+      "acceptance": [
+        "后端、前端、构建、Docker与容量分档",
+        "取消、恢复、版本与租约硬门槛",
+        "替身证据与真实模型分列"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N2-PROBE",
+      "title": "新版 DeepSeek 官方身份探针",
+      "owner": "finals-evaluation-engineer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N1-OFFLINE"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/probe"
+      ],
+      "acceptance": [
+        "一次出站，可观察返回身份、HTTP状态与用量",
+        "证据绑定候选，保留原始终态"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N3-PILOT",
+      "title": "滚动两对四槽官方试跑",
+      "owner": "finals-evaluation-engineer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N2-PROBE"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/pilot"
+      ],
+      "acceptance": [
+        "固定同版两臂，AB/BA各一对",
+        "独立验收双保存、计量、停止与回收"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N4-ROLLING",
+      "title": "滚动执行机制 12 对正式实测",
+      "owner": "finals-evaluation-engineer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N3-PILOT"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/rolling"
+      ],
+      "acceptance": [
+        "24个安排槽和配对方向",
+        "真实双保存、时间、用量和独立复算"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N4-STRATEGIES",
+      "title": "原生分工三策略 24 槽",
+      "owner": "finals-evaluation-engineer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N3-PILOT"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/strategies"
+      ],
+      "acceptance": [
+        "四类任务双重复三臂",
+        "各臂首终态、功能、保存、成本与计划覆盖"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N4-REPAIR",
+      "title": "固定与适配反馈 6 槽",
+      "owner": "finals-evaluation-engineer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N3-PILOT"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/repair"
+      ],
+      "acceptance": [
+        "三个冻结失败候选配对",
+        "真实失败、源码改动、验收和保存"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N4-PRESSURE",
+      "title": "真实官方并发 1/2 档",
+      "owner": "finals-evaluation-engineer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N3-PILOT"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/pressure"
+      ],
+      "acceptance": [
+        "三个真实项目槽",
+        "平台和供应商拒绝与回收分列"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N4-PRODUCT",
+      "title": "原生项目与新版 Flask 双轮",
+      "owner": "finals-evaluation-engineer",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N3-PILOT"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/product"
+      ],
+      "acceptance": [
+        "三个原生项目和同 Flask 项目 V1→V2→V3",
+        "冻结维护者验收、浏览器、回放、下载"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N5-CANDIDATE",
+      "title": "新版候选与默认策略锁版",
+      "owner": "finals-lead",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N4-ROLLING",
+        "AF-N4-STRATEGIES",
+        "AF-N4-REPAIR",
+        "AF-N4-PRESSURE",
+        "AF-N4-PRODUCT"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/release-candidate"
+      ],
+      "acceptance": [
+        "新版证据和候选哈希绑定",
+        "按预登记判定滚动是否默认"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N6-MATERIALS",
+      "title": "统一生成新版答辩和评审材料",
+      "owner": "finals-release-editor",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N5-CANDIDATE"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/materials"
+      ],
+      "acceptance": [
+        "全部材料读取独立签字的新证据",
+        "PPT、两版逐页稿、问答、PDF、视频、SRT和离线回放"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    },
+    {
+      "id": "AF-N7-RELEASE",
+      "title": "干净解包双入口复核与完整公开包",
+      "owner": "finals-lead",
+      "reviewer": "finals-qa-lead",
+      "depends_on": [
+        "AF-N6-MATERIALS"
+      ],
+      "write_paths": [
+        ".agentforge/finals/official-deepseek-rebaseline-20261128/release"
+      ],
+      "acceptance": [
+        "源码和逐成员哈希、凭据扫描、离线和两版 PowerShell",
+        "干净包真实普通 Python 与 Flask 项目保存",
+        "最终独立 QA 回执"
+      ],
+      "priority": 1,
+      "max_revisions": 3
+    }
+  ]
+}

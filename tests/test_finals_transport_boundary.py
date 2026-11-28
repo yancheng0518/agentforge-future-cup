@@ -189,3 +189,45 @@ def test_shared_start_interval_does_not_wait_for_first_response(model_and_run):
     assert totals["provider_calls_started"] == totals["model_calls"] == 2
     assert totals["budget_tokens"] == totals["tokens"] == 18
     assert totals["metrics_complete"] is True
+
+def test_response_archives_actual_model_and_billing_only(model_and_run):
+    model, run, opener = model_and_run
+    payload = {
+        "model": "observed-deepseek-build",
+        "id": "private-provider-id",
+        "usage": {
+            "prompt_tokens": 10,
+            "prompt_cache_hit_tokens": 4,
+            "prompt_cache_miss_tokens": 6,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "completion_tokens_details": {"reasoning_tokens": 3, "private": "omit"},
+            "extra": "omit",
+        },
+        "choices": [{"message": {"content": "ok", "reasoning_content": "private reasoning"}}],
+    }
+    stream = io.BytesIO(json.dumps(payload).encode())
+    stream.status = 200
+    opener.side_effect = None
+    opener.return_value = stream
+
+    asyncio.run(request(model, run))
+    record, = records(model, run)
+    assert record["request"]["model"] != record["response_model"] == "observed-deepseek-build"
+    assert record["provider_http_status"] == 200
+    assert record["usage"] == {
+        "prompt_tokens": 10, "prompt_cache_hit_tokens": 4, "prompt_cache_miss_tokens": 6,
+        "completion_tokens": 5, "total_tokens": 15, "completion_tokens_details": {"reasoning_tokens": 3},
+    }
+    assert len(record["response_id_sha256"]) == 64
+    assert all(word not in json.dumps(record) for word in ("private reasoning", "private-provider-id", "omit"))
+    event = next(event for event in model.store.events(run["id"]) if event["type"] == "model_response")
+    assert event["data"]["response_model"] == record["response_model"]
+
+
+def test_provider_missing_or_echoed_model_is_not_replaced_with_configured_name():
+    secret = "UNIT-KEY-NEVER-VALID"
+    assert transport.provider_response_evidence({}) == {"response_model": None, "usage": {}}
+    assert transport.provider_response_evidence({
+        "model": secret, "id": secret, "usage": {"total_tokens": True, "prompt_tokens": -1},
+    }, secret) == {"response_model": None, "usage": {}}

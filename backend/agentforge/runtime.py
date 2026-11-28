@@ -58,6 +58,7 @@ class ModelRequestBoundary:
         self.native = False
         self.started = None
         self.finished = None
+        self.http_status = None
 
     @property
     def cancelled(self):
@@ -88,6 +89,11 @@ class ModelRequestBoundary:
             self.started = (datetime.now(timezone.utc).isoformat(), started)
             return started
 
+    def observe_http_status(self, status):
+        if type(status) is int and 100 <= status <= 599:
+            with self._lock:
+                self.http_status = status
+
     def finish_send(self):
         with self._lock:
             self.finished = (datetime.now(timezone.utc).isoformat(), time.monotonic())
@@ -106,6 +112,8 @@ class ModelRequestBoundary:
                 return {"provider_send_observed": False if unsent else None}
             stamped, tick = self.started
             timing = {"provider_send_observed": True, "provider_sent_at": stamped}
+            if self.http_status is not None:
+                timing["provider_http_status"] = self.http_status
             if self.finished is not None:
                 ended_at, ended = self.finished
                 timing.update(provider_finished_at=ended_at, provider_duration_ms=round((ended - tick) * 1000))
@@ -192,6 +200,33 @@ def _settings(root: Path) -> dict:
             "docker_backend": get("AGENTFORGE_DOCKER_BACKEND", "native"),
             "wsl_distro": get("AGENTFORGE_WSL_DISTRO", "AgentForge"),
             "image": get("AGENTFORGE_TEST_IMAGE", "agentforge-test:py313")}
+
+
+def provider_response_evidence(response, credential=""):
+    """Project provider identity and billing fields without response bodies or credentials."""
+    if not isinstance(response, dict):
+        return {"response_model": None, "usage": {}}
+
+    model = response.get("model")
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", model) or (credential and credential in model):
+        model = None
+    source_usage = response.get("usage")
+    source_usage = source_usage if isinstance(source_usage, dict) else {}
+    usage = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens",
+                "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
+        if type(value := source_usage.get(key)) is int and value >= 0:
+            usage[key] = value
+
+    details = source_usage.get("completion_tokens_details")
+    if isinstance(details, dict) and type(reasoning := details.get("reasoning_tokens")) is int and reasoning >= 0:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning}
+
+    evidence = {"response_model": model, "usage": usage}
+    response_id = response.get("id")
+    if isinstance(response_id, str) and 0 < len(response_id) <= 256 and not (credential and credential in response_id):
+        evidence["response_id_sha256"] = hashlib.sha256(response_id.encode("utf-8", errors="replace")).hexdigest()
+    return evidence
 
 
 def official_model_options(settings):
@@ -408,11 +443,15 @@ class Runtime:
         _claim_model_send(self.settings.get("min_request_interval", 0.0), boundary)
         try:
             with opener.open(request, timeout=self.settings["timeout"]) as response:
+                if boundary is not None:
+                    boundary.observe_http_status(getattr(response, "status", None))
                 raw = response.read(524289)
                 if len(raw) > 524288:
                     raise RuntimeErrorSafe("Model response exceeds size limit")
                 return json.loads(raw)
         except urllib.error.HTTPError as exc:
+            if boundary is not None:
+                boundary.observe_http_status(exc.code)
             if exc.code == 401:
                 raise ProviderHTTPError(exc.code, f"模型 HTTP 401；DeepSeek 官方 API Key 认证失败，请检查 {DEEPSEEK_KEY_ENV}。") from None
             if exc.code == 402:
