@@ -22,7 +22,7 @@ from .autonomous_model import canonical_sha256
 from .completion_gate import MaintainerStore, expected_envelope, public_receipt
 from .projects import ProjectStore, ProjectConflictError
 from .project_runner import ProjectRunner
-from .runtime import RuntimeErrorSafe
+from .runtime import MODEL_KEY_REQUIRED, RuntimeErrorSafe
 from .web_config import web_runtime_sha256
 
 LOGGER = logging.getLogger(__name__)
@@ -418,8 +418,10 @@ def mount_projects(app, root, data_dir, engine):
         try:
             project_or_404(project_id)
             health = await engine.runtime.health()
-            if not health['model']['configured'] or not health['sandbox']['available']:
-                raise HTTPException(409, '需要真实模型和 Docker；不会切换为模拟或主机执行')
+            if not health['model']['configured']:
+                raise HTTPException(409, MODEL_KEY_REQUIRED)
+            if not health['sandbox']['available']:
+                raise HTTPException(409, '项目运行需要可用的 Docker 隔离环境。')
             revision = revision_or_404(project_id, body.base_revision_id)
             if revision.get('web'):
                 await app.state.validate_web_runtime(revision['web'])

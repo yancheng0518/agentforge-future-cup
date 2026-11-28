@@ -1,10 +1,16 @@
 # AgentForge 多智能体开发工作台
 
-> **一键启动**：仓库根目录运行 `powershell -ExecutionPolicy Bypass -File .\一键启动.ps1`（自动装依赖、构前端、尝试启动 Docker 并打开工作台；无模型 Key 可浏览历史运行）。部署与复现细节见 [部署与复现指南](docs/deploy-and-reproduce.md)。
+> 在仓库根目录运行 `powershell -ExecutionPolicy Bypass -File .\一键启动.ps1`。脚本安装依赖、构建前端、尝试启动 Docker 并打开工作台。无 Key 时可浏览随包回放。 [部署与复现指南](docs/deploy-and-reproduce.md)
+
+> 真实模型任务直连 DeepSeek 官方 `deepseek-flash`。部署方自备官方 API Key，通过 `DEEPSEEK_API_KEY` 配置。 [模型接入](docs/model-access.md) · [DeepSeek 密钥管理](https://platform.deepseek.com/api_keys)
 
 > **初赛提交材料（2026-11-12）**：方案书 PDF、方案讲解 PPT、演示视频、评审版复现说明与证据索引见 [`submission/`](submission/README-评审版.md)。评委请先读[评审版说明](submission/README-评审版.md)，其中含 5 分钟体验/复现路径、赛题要求对照与证据索引。
 
 未来杯赛题一的本地原型，React + FastAPI + SQLite。评审请先阅读 [submission/README-评审版.md](submission/README-评审版.md)。
+
+## 历史实现与实验记录
+
+下列带日期的模型结果来自各自原批次。赛方网关的工单和评测正用 DeepSeek 官方线路重新采样，新结果以对应批次的证据为准。
 
 **2026-11-10 交付页与收尾预算**：项目版本页现在先展示验收依据、下载与开发过程，再显示真实 Web 预览和下一步需求。新运行在原总预算内预留最终验收/审查资源，接近上限时停止扩张并按原门控收尾；不足或未通过则保留待处理。完整后端 872 项及 278 个子测试、前端 110 项及构建通过；已实测版本切换、预览刷新/实际操作/停止和 390px 布局。本批没有新增模型调用，不能据此宣称模型成功率提高。实现、截图、限制和 GitHub 记录见 [本批验证](docs/delivery-readiness-20261110.md)。最近一次本机验证使用 8005；默认脚本使用 8000；服务未运行时先启动。
 
@@ -81,28 +87,22 @@ Web 项目可先选择 `examples/web_board` 文件夹：确认 Web 模式、`app
 
 “新任务”入口支持标准库 Python 多模块项目和 JSON 可传递的函数输入输出；Python Web 工程通过“项目”入口导入。当前不是任意仓库或生产级通用开发器。AI 生成验收、语义审查均可能出错，测试通过不等于全部业务正确；界面标注验收来源及待复核原因。“新任务”使用独立工作区；“项目 → 继续开发”继承选定基线源码和原有回归验收。旧界面实测留存在 [历史交互验证](docs/conversation-ui-verification.md)。
 
-## 模型配置与实测
+## 配置 DeepSeek 官方 API
 
-复制 `.env.example` 到 `.env`，仅在本地填写：
+部署方在 DeepSeek 开放平台创建官方 API Key。后端使用 `https://api.deepseek.com` 和 `deepseek-flash`。可将密钥注入后端进程环境、在 Windows 用户环境变量填写，或在项目根目录 `.env` 写入以下变量。
 
 ```dotenv
-AGENTFORGE_LLM_BASE_URL=https://aigw.omniedu.com/v1
-AGENTFORGE_LLM_MODEL=deepseek-v4.1-flash
-AGENTFORGE_LLM_API_KEY=在本地填写
+DEEPSEEK_API_KEY=
 ```
 
-准确模型 ID 来自平台“模型说明”，不是展示名称。不要将密钥发到聊天、前端或仓库。项目不会自动使用其他应用的 DeepSeek 环境变量。修改配置后重启后端。
+首次使用 `.env` 可从 `.env.example` 复制。读取顺序是当前进程环境、项目 `.env`、Windows 当前用户环境，空值跳过。密钥仅供后端读取。配置后重启后端。 [DeepSeek 密钥管理](https://platform.deepseek.com/api_keys) · [官方接口说明](https://api-docs.deepseek.com/zh-cn/)
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\preflight.py
 .\.venv\Scripts\python.exe scripts\probe_model.py
 ```
 
-`preflight.py` 只检查配置和 Docker，不发模型请求；条件不足退出码 2。`probe_model.py` 会发送最多两次小请求，先验证只读函数工具调用，再验证 JSON 输出。可能计费；不假定页面上的 0 元或资源包状态就是免费承诺。输出脱敏证据到 `.agentforge/model-probe.json`，退出码 0 才是该次探测通过。费用、账户授权和限流实际表现仍需平台确认。
-
-当前配置的 `deepseek-v4.1-flash` 已通过真实协议探针：2 次请求、564 tokens，只读工具调用与 JSON 输出均成功，证据在 `.agentforge/model-probe-flash.json`。工作台环境详情中的“已读取本地配置”仅表示配置存在；是否实际调用成功应查看对应运行或探针证据。
-
-历史上旧 Key 和新建 `AgentForge-dev` Key 都曾返回 403，且可访问模型列表为空。用户充值后，同一账户的可访问模型列表返回 8 条；原 `deepseek-v4-pro` 不在其中，调用变为 503“没有可用模型渠道”。因此已按可访问列表中的准确 ID 切换到 `deepseek-v4.1-flash` 并实测成功。上述变化是本账户的观测结果，不代表平台所有模型都必须购买资源包或都已可用。历史记录及错误分类见 [模型诊断](docs/model-diagnosis.md)。
+`preflight.py` 只检查配置与 Docker，条件不足返回 `2`。`probe_model.py` 发送最多两次真实请求，检查只读函数工具调用和 JSON 输出。探针使用部署方账户额度，脱敏结果写入 `.agentforge/model-probe.json`，退出码 `0` 表示本次检查通过。 [模型接入与故障排查](docs/model-access.md)
 
 ## 隔离验收
 
@@ -126,7 +126,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start-sandbox.ps1
 
 首次安装需按 [隔离环境配置](docs/sandbox-setup.md) 校验官方 WSL MSI 和 Ubuntu rootfs，再执行 `scripts/setup-wsl-sandbox.ps1` 导入专用发行版、安装官方 Docker Engine 并构建镜像。已有原生 Linux 容器 Docker 的其他机器可设置 `AGENTFORGE_DOCKER_BACKEND=native`，使用 `scripts/setup-sandbox.ps1` 构建。本机 Win11 build 22000 不满足当前 Docker Desktop 要求，本次已实际验证的是 WSL 内 Engine 路径。
 
-当前本地验收镜像 ID 为 `sha256:a6bd11ad555ce7120a31432d37209ae7050d0079f8a15f8e7bbd2ae1cac1f296`（2026-11-14 使用固定 base digest 重建）。本次构建实际解析的基础镜像为 `python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90`；`sandbox/Dockerfile` 的 `FROM` **仍使用浮动标签** `python:3.13-slim`，记录 digest 不代表已锁定构建。正式提交前仍须固定基础镜像 digest 并在新环境复现。
+本地已验证的验收镜像 ID 为 `sha256:a6bd11ad555ce7120a31432d37209ae7050d0079f8a15f8e7bbd2ae1cac1f296`。`sandbox/Dockerfile` 的 `FROM` 已固定为 `python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90`。部署方可用 `preflight.py` 确认自己的验收环境。
 
 运行容器关闭网络、只读根目录和代码/验收挂载、非 root、丢弃 capabilities、限制内存/CPU/进程数，外层 25 秒超时并清理容器。独立验收在容器父进程中执行，候选只在子进程中通过受限 JSON 协议提供 TodoStore 行为；候选标准输出不会作为测试结果直接转发。返回引用变更通过代理转发，避免拷贝语义被序列化掩盖。
 
@@ -176,7 +176,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1
 
 同模型、同任务、同预算上限的三组对照由 `scripts/evaluate_comparison.py` 执行：单 Agent 直接开发、固定串行多 Agent、动态并行多 Agent。统一功能终点为冻结 Docker 验收，原生审查门控另记；所有计划试次和失败均保留。设计、实际结果与命令见 [同期对照实验](docs/comparison-evaluation.md)。该脚本直接使用独立运行数据库，不要求启动 API 或前端。
 
-已完成 24 个原计划槽位：功能通过分别 6/8、6/8、8/8，完整流程分别 6/8、6/8、7/8；保留 4 次 HTTP 429、13 次格式重试及 1 次本地记录中断。追加阶段只补原先未提交的 9 次，没有重测失败。复现包为 `output/agentforge-comparison-reproduction-20261108.zip`，历史多任务包保持原样。
+历史赛方网关批次完成 24 个计划槽位，功能通过分别为 6/8、6/8、8/8，完整流程分别为 6/8、6/8、7/8。原批次保留 4 次 HTTP 429、13 次格式重试和 1 次本地记录中断，复现包为 `output/agentforge-comparison-reproduction-20261108.zip`。官方线路重跑按新批次统计。
 
 换机从零复现仍待验证；正式材料（白皮书/方案书/PPT）与演示视频已完成并随初赛提交包提供。不能从平台单元测试或小样本对照推导普遍效果提升。
 

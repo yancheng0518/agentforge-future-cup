@@ -56,6 +56,7 @@ foreach ($candidate in @($script:root, (Join-Path $script:root '05_项目代码'
     }
 }
 if (-not $codeRoot) { throw "找不到项目代码目录（需要 backend\agentforge\app.py）。" }
+. (Join-Path $codeRoot 'scripts\deepseek-config.ps1')
 
 Write-Host "AgentForge 部署脚本 · 赛题一+奶龙队+AgentForge" -ForegroundColor White
 Write-Host "代码目录：$codeRoot"
@@ -90,14 +91,8 @@ function Show-State($state) {
     Write-Note "验收镜像 py313      : $(if ($state.ImagePresent) { '已构建' } else { '未构建' })"
     Write-Note "WSL MSI（离线输入） : $(if ($state.MsiPresent) { '已存在' } else { '缺失' })"
     Write-Note "Ubuntu rootfs       : $(if ($state.RootfsPresent) { '已存在' } else { '缺失' })"
-    $envFile = Join-Path $codeRoot '.env'
-    if (Test-Path -LiteralPath $envFile) {
-        $keyLine = Get-Content -LiteralPath $envFile -Encoding utf8 | Where-Object { $_ -match '^AGENTFORGE_LLM_API_KEY=' }
-        $hasKey = $keyLine -and ($keyLine -replace '^AGENTFORGE_LLM_API_KEY=', '').Trim().Length -gt 0
-        Write-Note "模型 API Key        : $(if ($hasKey) { '已填写（不显示内容）' } else { '未填写' })"
-    } else {
-        Write-Note "模型 API Key        : 缺少 .env（可由 setup.ps1 从 .env.example 生成）"
-    }
+    $hasKey = [bool](Get-DeepSeekKeySource $codeRoot)
+    Write-Note "DeepSeek 官方 API Key: $(if ($hasKey) { '已读取配置' } else { '未配置 DEEPSEEK_API_KEY' })"
 }
 
 function Set-EnvBackend([string]$backend) {
@@ -129,7 +124,7 @@ if ($CheckOnly) {
     Write-Note "Node.js             : $(try { (& node --version) } catch { '未安装' })"
     Show-State $state
     Write-Step '结论'
-    if ($state.DistroPresent -and $state.ImagePresent) { Write-Ok '隔离环境已就绪；配置 .env 后可运行真实任务' }
+    if ($state.DistroPresent -and $state.ImagePresent) { Write-Ok '隔离环境已就绪，真实任务由部署方配置 DeepSeek 官方 API Key' }
     elseif ($state.DistroPresent) { Write-Warn '发行版已存在但验收镜像缺失；运行本脚本（不带 -SkipSandbox）补齐' }
     else { Write-Warn '隔离环境未安装；参照《部署与复现指南》首次部署步骤' }
     Write-Ok '检查完成（未做任何修改）。'
@@ -200,7 +195,7 @@ if ($SkipSandbox) {
 Write-Step '运行环境预检（不发送模型请求）'
 $pyExe = Join-Path $codeRoot '.venv\Scripts\python.exe'
 if (Test-Path -LiteralPath $pyExe) {
-    & $pyExe (Join-Path $codeRoot 'scripts\preflight.py')
+    Invoke-DeploymentPreflight $pyExe $codeRoot
     $preflightExit = $LASTEXITCODE
 } else {
     $preflightExit = 127
@@ -209,10 +204,10 @@ if (Test-Path -LiteralPath $pyExe) {
 
 Write-Step '部署结果'
 if ($preflightExit -eq 0) {
-    Write-Ok '模型配置与隔离环境均可用，可以运行真实任务'
+    Write-Ok '已读取 DeepSeek 官方 Key 配置，隔离环境已就绪'
 } elseif ($preflightExit -eq 2) {
-    Write-Warn '预检未完全通过：通常是 .env 未填写模型 Key 或 Docker 未就绪'
-    Write-Note '界面与演示数据仍可浏览；真实运行请按《模型接入文档》填写 .env 后重跑 preflight.py'
+    Write-Warn '预检条件不足，请检查 DEEPSEEK_API_KEY 与 Docker'
+    Write-Note '界面与演示数据仍可浏览。真实运行需要部署方自备 DeepSeek 官方 API Key，详见《模型接入文档》。'
 } else {
     Write-Warn "预检异常退出码 $preflightExit"
 }

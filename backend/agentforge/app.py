@@ -15,7 +15,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .definitions import WORKFLOWS
 from .engine import Engine, candidate_fingerprint
-from .runtime import Runtime
+from .runtime import MODEL_KEY_REQUIRED, Runtime
 from .storage import Store
 from .task_catalog import TASKS, list_tasks, snapshot_task
 from .autonomous_api import mount_autonomous
@@ -175,7 +175,7 @@ def create_app(root=None, data_dir=None, runtime=None):
         if body.mode == "live":
             state = await runtime.health()
             if not state.get("model", {}).get("configured"):
-                raise HTTPException(409, "真实模型未配置；请在服务端本地配置密钥")
+                raise HTTPException(409, MODEL_KEY_REQUIRED)
         try:
             run = engine.create_run(body.requirement.strip(), body.workflow_id, body.mode, body.task_id)
         except (ValueError, FileNotFoundError) as exc:

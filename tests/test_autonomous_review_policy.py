@@ -11,7 +11,7 @@ from agentforge.autonomous_model import CONTRACT_REVIEW_PROMPT, FINAL_REVIEW_PRO
 def test_revision_has_original_request_and_previous_proposal_without_changing_budget(tmp_path):
     async def scenario():
         runtime, store, engine = environment(tmp_path)
-        runtime.settings.update(base_url="https://aigw.omniedu.com/v1", model="deepseek-v4.1-flash")
+        runtime.settings.update(base_url="https://api.deepseek.com", model="deepseek-flash")
         original = "实现整数相加，不要求校验 JSON 之外的输入类型。"
         run = engine.create_run_from_requirement(original, {"max_calls": 40, "max_tokens": 300000,
                                                             "max_output_tokens": 8192})

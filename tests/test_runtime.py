@@ -260,21 +260,50 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tool_choice", payload)
         self.assertEqual(post.call_count, 1)
 
-    async def test_settings_do_not_guess_provider_from_unrelated_key(self):
-        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "unrelated-key", "DEEPSEEK_MODEL": "unrelated-model"}, clear=True), patch("agentforge.runtime._user_env", side_effect=AssertionError("Do not read unrelated user credentials")):
+    async def test_legacy_credentials_and_provider_overrides_are_ignored(self):
+        legacy = {"AGENTFORGE_LLM_API_KEY": "legacy-key", "AGENTFORGE_LLM_MODEL": "legacy-model",
+                  "AGENTFORGE_LLM_BASE_URL": "https://legacy.invalid/v1", "DEEPSEEK_MODEL": "unrelated-model"}
+        (self.root / ".env").write_text("AGENTFORGE_LLM_API_KEY=legacy-dotenv-key\n", encoding="utf-8")
+        with patch.dict(os.environ, legacy, clear=True), patch("agentforge.runtime._user_env", return_value="") as user_env:
             settings = _settings(self.root)
+        user_env.assert_called_once_with("DEEPSEEK_API_KEY")
         self.assertEqual(settings["api_key"], "")
-        self.assertEqual(settings["model"], "")
-        self.assertEqual(settings["base_url"], "https://aigw.omniedu.com/v1")
+        self.assertEqual(settings["model"], "deepseek-flash")
+        self.assertEqual(settings["base_url"], "https://api.deepseek.com")
         self.assertEqual(settings["key_source"], "unconfigured")
 
-    async def test_project_settings_override_defaults_without_exposing_key(self):
-        (self.root / ".env").write_text("AGENTFORGE_LLM_API_KEY=unit-test-key\nAGENTFORGE_LLM_MODEL=enabled-model\nAGENTFORGE_LLM_BASE_URL=https://example.invalid/v1/\n", encoding="utf-8")
-        with patch.dict(os.environ, {}, clear=True):
-            settings = _settings(self.root)
-        self.assertEqual(settings["model"], "enabled-model")
-        self.assertEqual(settings["base_url"], "https://example.invalid/v1")
-        self.assertEqual(settings["api_key"], "unit-test-key")
+    async def test_official_key_priority_and_transport_ignore_legacy_settings(self):
+        path = self.root / ".env"
+        path.write_text("# DEEPSEEK_API_KEY=comment\nDEEPSEEK_API_KEY=discarded\n DEEPSEEK_API_KEY = ' dotenv-key ' \n"
+                        "AGENTFORGE_LLM_API_KEY=legacy-key\nAGENTFORGE_LLM_BASE_URL=https://example.invalid/v1\n"
+                        "AGENTFORGE_LLM_MIN_INTERVAL=0\n", encoding="utf-8-sig")
+        with patch("agentforge.runtime._user_env", return_value=" user-key ") as user_env:
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "  process-key  "}, clear=True):
+                runtime = Runtime(self.root, self.root / "data")
+            self.assertEqual((runtime.settings["api_key"], runtime.settings["key_source"]), ("process-key", "process_environment"))
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "  "}, clear=True):
+                settings = _settings(self.root)
+            self.assertEqual((settings["api_key"], settings["key_source"]), ("dotenv-key", "dotenv"))
+            user_env.assert_not_called()
+            path.write_text('DEEPSEEK_API_KEY=" "\n', encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                settings = _settings(self.root)
+            self.assertEqual((settings["api_key"], settings["key_source"]), ("user-key", "windows_user_environment"))
+            user_env.assert_called_once_with("DEEPSEEK_API_KEY")
+
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = b'{"choices":[]}'
+        opener = Mock()
+        opener.open.return_value = response
+        with patch("urllib.request.build_opener", return_value=opener) as build_opener:
+            self.assertEqual(runtime._post({"model": "deepseek-flash"}), {"choices": []})
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.deepseek.com/chat/completions")
+        self.assertEqual(request.get_header("Authorization"), "Bearer process-key")
+        redirect_handler = build_opener.call_args.args[0]
+        self.assertIsNone(redirect_handler.redirect_request(request, None, 307, "redirect", {}, "https://example.invalid"))
 
     async def test_invalid_model_json_and_role_contract_are_rejected(self):
         for content in ("not json", "[]", '{"passed":"yes","issues":[]}'):
@@ -283,7 +312,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_http_errors_never_expose_provider_body_or_key(self):
         secret = self.settings["api_key"]
-        for status, hint in ((401, "权限"), (403, "权限"), (429, "限流"), (503, "服务渠道")):
+        for status, hint in ((401, "DEEPSEEK_API_KEY"), (402, "余额"), (403, "权限"), (429, "限速"), (503, "暂不可用")):
             with self.subTest(status=status):
                 error = urllib.error.HTTPError("https://example.invalid", status, "secret " + secret, {}, io.BytesIO(secret.encode()))
                 opener = Mock()

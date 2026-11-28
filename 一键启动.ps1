@@ -5,7 +5,7 @@
 .DESCRIPTION
   自动完成：载入演示数据（压缩包布局时）→ 检查/安装依赖 → 构建前端 → 启动 WSL Docker
   → 预检 → 启动本地工作台 → 打开浏览器。
-  没有模型 API Key 时仍可浏览历史运行、协作图与项目版本；真实模型闭环需在 .env 配置 Key。
+  无 Key 时可浏览历史运行、协作图与项目版本。真实模型运行由部署方配置 DEEPSEEK_API_KEY。
   本脚本不会安装 Docker/WSL，也不会修改系统防火墙或端口策略；仅监听 127.0.0.1。
 
 .PARAMETER Port
@@ -50,6 +50,7 @@ foreach ($candidate in @($script:root, (Join-Path $script:root '05_项目代码'
 if (-not $codeRoot) {
     throw "找不到项目代码目录（需要 backend\agentforge\app.py）。请将本脚本放在压缩包根目录或仓库根目录运行。"
 }
+. (Join-Path $codeRoot 'scripts\deepseek-config.ps1')
 
 Write-Host "AgentForge 多智能体开发编排工作台 · 一键启动" -ForegroundColor White
 Write-Host "赛题一+奶龙队+AgentForge · 2026 第五届未来杯创新大赛" -ForegroundColor DarkGray
@@ -84,17 +85,11 @@ if ($SelfTest) {
         $imagePresent = ($LASTEXITCODE -eq 0)
     }
     Write-Host "  WSL/Docker      : $(if ($distroPresent) { if ($imagePresent) { '发行版与验收镜像可用' } else { '发行版存在，验收镜像缺失' } } else { '未安装 AgentForge 发行版' })"
-    $envFile = Join-Path $codeRoot '.env'
-    if (Test-Path -LiteralPath $envFile) {
-        $keyLine = Get-Content -LiteralPath $envFile -Encoding utf8 | Where-Object { $_ -match '^AGENTFORGE_LLM_API_KEY=' }
-        $hasKey = $keyLine -and ($keyLine -replace '^AGENTFORGE_LLM_API_KEY=', '').Trim().Length -gt 0
-        Write-Host "  模型 API Key    : $(if ($hasKey) { '已填写（不显示内容）' } else { '未填写' })"
-    } else {
-        Write-Host '  模型 API Key    : 缺少 .env'
-    }
+    $hasKey = [bool](Get-DeepSeekKeySource $codeRoot)
+    Write-Host "  DeepSeek 官方 API Key: $(if ($hasKey) { '已读取配置' } else { '未配置 DEEPSEEK_API_KEY' })"
     if (Test-Path -LiteralPath $pyExe) {
         Write-Step '只读预检（不发送模型请求）'
-        & $pyExe (Join-Path $codeRoot 'scripts\preflight.py')
+        Invoke-DeploymentPreflight $pyExe $codeRoot
         Write-Host "  预检退出码      : $LASTEXITCODE"
     } else {
         Write-Host '  预检            : 未运行（缺少 Python 虚拟环境）'
@@ -148,7 +143,9 @@ if (-not $SkipSetup) {
     }
     if (-not (Test-Path -LiteralPath (Join-Path $codeRoot '.env'))) {
         Copy-Item -LiteralPath (Join-Path $codeRoot '.env.example') -Destination (Join-Path $codeRoot '.env')
-        Write-Warn '已从 .env.example 创建 .env；如需真实模型运行，请填写 AGENTFORGE_LLM_API_KEY'
+        if (-not (Get-DeepSeekKeySource $codeRoot)) {
+            Write-Warn '已从模板创建 .env。真实运行前请配置自备的 DeepSeek 官方 DEEPSEEK_API_KEY。'
+        }
     }
 }
 
@@ -173,10 +170,10 @@ if (-not $SkipSandbox) {
 # ---- 4. preflight ----
 Write-Step '运行环境预检（不发送模型请求）'
 if (Test-Path -LiteralPath $pyExe) {
-    & $pyExe (Join-Path $codeRoot 'scripts\preflight.py')
+    Invoke-DeploymentPreflight $pyExe $codeRoot
     $preflightExit = $LASTEXITCODE
-    if ($preflightExit -eq 0) { Write-Ok '模型配置与隔离环境均可用' }
-    elseif ($preflightExit -eq 2) { Write-Warn '预检未完全通过（缺模型 Key 或 Docker）；仍可浏览已有运行记录' }
+    if ($preflightExit -eq 0) { Write-Ok '已读取 DeepSeek 官方 Key 配置，隔离环境已就绪' }
+    elseif ($preflightExit -eq 2) { Write-Warn '请检查 DEEPSEEK_API_KEY 与 Docker。仍可浏览已有运行记录。' }
     else { Write-Warn "预检退出码 $preflightExit" }
 } else {
     $preflightExit = 127
@@ -219,6 +216,6 @@ if (-not $NoBrowser) { Start-Process $url }
 Write-Host ""
 Write-Host "使用说明：" -ForegroundColor White
 Write-Host "  · 左侧「任务记录 / 项目」可浏览已保存的真实运行、协作图与项目版本（无需模型 Key）。"
-Write-Host "  · 新建真实模型任务需要 .env 中 AGENTFORGE_LLM_API_KEY，并需要 Docker 隔离环境。"
+Write-Host "  · 新建真实模型任务需要部署方自备 DeepSeek 官方 API Key（DEEPSEEK_API_KEY）和 Docker。"
 Write-Host "  · 关闭新打开的 PowerShell 窗口或按 Ctrl+C 即可停止服务。"
 Write-Host "  · 仅监听 127.0.0.1，不是公网服务。"

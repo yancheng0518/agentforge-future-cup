@@ -10,7 +10,7 @@ import urllib.error
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
-from agentforge.runtime import Runtime, RuntimeErrorSafe
+from agentforge.runtime import MODEL_KEY_REQUIRED, Runtime, RuntimeErrorSafe, official_model_options
 
 
 def http_diagnostics(cause):
@@ -18,8 +18,12 @@ def http_diagnostics(cause):
     category = "provider_rejected_request"
     if cause.code == 401:
         category = "credential_or_authorization"
+    elif cause.code == 402:
+        category = "quota_or_balance"
     elif cause.code == 403:
         category = "permission_denied"
+    elif cause.code == 429:
+        category = "rate_limited"
     elif cause.code >= 500:
         category = "provider_unavailable"
     try:
@@ -29,7 +33,9 @@ def http_diagnostics(cause):
         message = message.casefold() if isinstance(message, str) else ""
         # The explicit channel error must win over incidental words such as
         # "token" in a model name or diagnostic suffix. It is a routing failure.
-        if "no available channel for model" in message:
+        if cause.code in (401, 402, 429):
+            pass
+        elif "no available channel for model" in message:
             category = "model_channel_unavailable"
         elif any(term in message for term in ("insufficient", "balance", "quota", "余额", "欠费", "额度")):
             category = "quota_or_balance"
@@ -43,12 +49,13 @@ def http_diagnostics(cause):
         pass
     hints = {
         "model_channel_unavailable": "平台当前没有可供该模型使用的服务渠道；请核查平台模型渠道状态与账户分组。",
-        "provider_unavailable": "模型服务暂不可用；请核查平台服务状态后重试。",
-        "quota_or_balance": "模型额度或余额不足；请核查平台账户额度。",
-        "model_not_enabled": "模型服务尚未开通；请核查平台模型开通状态。",
-        "credential_or_authorization": "模型凭据或授权校验失败；请核查平台密钥及其模型权限。",
-        "permission_denied": "平台拒绝访问；请核查账户及模型权限。",
-        "provider_rejected_request": "平台拒绝该请求；请核查平台接口要求。",
+        "provider_unavailable": "DeepSeek 模型服务暂不可用，请稍后重试。",
+        "quota_or_balance": "请检查 DeepSeek 账户余额和额度。",
+        "model_not_enabled": "请检查 DeepSeek 账户的模型权限。",
+        "rate_limited": "DeepSeek API 请求达到限速，请降低请求频率或稍后重试。",
+        "credential_or_authorization": "认证或授权失败，请检查 DEEPSEEK_API_KEY。",
+        "permission_denied": "访问被拒绝，请检查 DeepSeek 账户权限。",
+        "provider_rejected_request": "请求被拒绝，请检查 DeepSeek 接口参数。",
     }
     return {"http_status": cause.code, "error_category": category,
             "error": f"模型 HTTP {cause.code}；{hints[category]}"}
@@ -65,12 +72,10 @@ async def main():
     started = time.monotonic()
     try:
         if not settings["api_key"] or not settings["model"]:
-            raise RuntimeErrorSafe("请在本地 .env 填写比赛平台 API Key 和已开通的准确模型 ID。")
+            raise RuntimeErrorSafe(MODEL_KEY_REQUIRED)
         tool = {"type": "function", "function": {"name": "read_project", "description": "Read a controlled example file.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}
         messages = [{"role": "user", "content": "Call read_project once. Then return JSON: {\"file\":\"todo.py\",\"ok\":true}."}]
-        # Omniedu documents V4 as thinking-on by default; the bounded protocol
-        # check does not need reasoning tokens and explicitly disables it.
-        extra = {"thinking": {"type": "disabled"}} if settings["model"].startswith("deepseek-v4") else {}
+        extra = official_model_options(settings)
         payload = {"model": settings["model"], "messages": messages, "tools": [tool], "tool_choice": {"type": "function", "function": {"name": "read_project"}}, "max_tokens": 256, **extra}
         evidence["requests"] += 1
         first = await asyncio.to_thread(runtime._post, payload)
@@ -83,7 +88,9 @@ async def main():
         project = await runtime.read_project()
         messages.append({"role": "tool", "tool_call_id": calls[0]["id"], "content": json.dumps(project)})
         evidence["requests"] += 1
-        second = await asyncio.to_thread(runtime._post, {"model": settings["model"], "messages": messages, "response_format": {"type": "json_object"}, "max_tokens": 256, **extra})
+        second = await asyncio.to_thread(runtime._post, {"model": settings["model"], "messages": messages, "tools": [tool],
+                                                         "tool_choice": "none", "response_format": {"type": "json_object"},
+                                                         "max_tokens": 256, **extra})
         output = json.loads(second["choices"][0]["message"]["content"])
         evidence["json_verified"] = isinstance(output, dict) and output.get("ok") is True and output.get("file") == "todo.py"
         evidence["passed"] = evidence["json_verified"]

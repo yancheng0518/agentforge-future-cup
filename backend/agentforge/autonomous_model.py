@@ -15,10 +15,10 @@ import os
 import re
 from pathlib import Path
 import time
-from urllib.parse import urlparse, unquote
+from urllib.parse import unquote
 import uuid
 
-from .runtime import RuntimeErrorSafe
+from .runtime import RuntimeErrorSafe, official_model_options
 from .storage import now
 from .autonomous_sandbox import validate_bundle, _sources
 from .autonomous_scheduler import profile_key
@@ -908,14 +908,7 @@ class AutonomousModel:
         return self._locks.setdefault(run_id, asyncio.Lock())
 
     def _provider_options(self):
-        # Match the existing, live-verified Runtime adapter. Omniedu DeepSeek V4
-        # otherwise spends this protocol's bounded output allowance on hidden
-        # reasoning and can return empty/truncated JSON despite a large cap.
-        # Do not send a vendor extension to unrelated providers or models.
-        settings = self.runtime.settings
-        if urlparse(settings["base_url"]).hostname == "aigw.omniedu.com" and settings["model"].startswith("deepseek-v4"):
-            return {"thinking": {"type": "disabled"}}
-        return {}
+        return official_model_options(self.runtime.settings)
 
     def config(self, budget=None):
         budget = budget or {}

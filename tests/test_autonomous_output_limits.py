@@ -10,11 +10,11 @@ from agentforge.autonomous_model import ModelProtocolError
 
 
 @pytest.mark.parametrize("base,model,expected", [
-    ("https://aigw.omniedu.com/v1", "deepseek-v4.1-flash", {"thinking": {"type": "disabled"}}),
-    ("https://aigw.omniedu.com/v1/", "deepseek-v4", {"thinking": {"type": "disabled"}}),
-    ("https://aigw.omniedu.com/v1", "different-model", {}),
-    ("https://example.invalid/v1", "deepseek-v4.1-flash", {}),
-    ("https://aigw.omniedu.com.example.invalid/v1", "deepseek-v4.1-flash", {}),
+    ("https://api.deepseek.com", "deepseek-flash", {"thinking": {"type": "disabled"}}),
+    ("https://api.deepseek.com/", "deepseek-flash", {"thinking": {"type": "disabled"}}),
+    ("https://api.deepseek.com", "different-model", {}),
+    ("https://example.invalid/v1", "deepseek-flash", {}),
+    ("https://api.deepseek.com.example.invalid/v1", "deepseek-flash", {}),
 ])
 def test_provider_option_is_frozen_and_sent_only_for_verified_vendor_model(tmp_path, base, model, expected):
     async def scenario():
@@ -37,7 +37,7 @@ def test_provider_option_is_frozen_and_sent_only_for_verified_vendor_model(tmp_p
 def test_empty_length_response_is_recorded_as_output_limit_then_bounded_retry(tmp_path):
     async def scenario():
         runtime, store, engine = environment(tmp_path)
-        runtime.settings.update(base_url="https://aigw.omniedu.com/v1", model="deepseek-v4.1-flash")
+        runtime.settings.update(base_url="https://api.deepseek.com", model="deepseek-flash")
         run = engine.create_run_from_requirement("计算整数相加", {"max_tokens": 300000, "max_output_tokens": 8192})
         truncated = {"choices": [{"message": {"content": "", "reasoning_content": "PRIVATE REASONING MUST NOT BE RETAINED"},
                                   "finish_reason": "length"}], "usage": {"total_tokens": 9000, "completion_tokens": 8192}}

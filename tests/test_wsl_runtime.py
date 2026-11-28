@@ -12,7 +12,7 @@ class WslRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.settings = {"api_key":"unit", "model":"deepseek-v4-pro", "base_url":"https://aigw.omniedu.com/v1",
+        self.settings = {"api_key":"unit", "model":"deepseek-flash", "base_url":"https://api.deepseek.com",
                          "key_source":"test", "timeout":60, "image":"agentforge-test:py313", "docker_backend":"wsl", "wsl_distro":"AgentForge"}
         with patch('agentforge.runtime._settings', return_value=self.settings):
             self.runtime = Runtime(self.root, self.root / 'data')
@@ -38,8 +38,9 @@ class WslRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeErrorSafe):
             self.runtime._docker_command('run')
 
-    async def test_omniedu_v4_disables_thinking_in_real_adapter(self):
+    async def test_official_adapter_uses_flash_even_for_legacy_agent_model(self):
         response = {'choices':[{'message':{'content':'{"passed":true,"issues":[]}'}}], 'usage':{'total_tokens':2}}
         with patch.object(self.runtime,'_post',return_value=response) as post:
-            await self.runtime.invoke({'role':'reviewer','tools':[]},{'mode':'live'}, {})
+            await self.runtime.invoke({'role':'reviewer','model':'legacy-override','tools':[]},{'mode':'live'}, {})
+        self.assertEqual(post.call_args.args[0]['model'], 'deepseek-flash')
         self.assertEqual(post.call_args.args[0]['thinking'], {'type':'disabled'})

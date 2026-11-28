@@ -51,7 +51,7 @@ function AgentSettings() {
   }, [load])
 
   function select(agent: Agent, isNew = false) {
-    setDraft({ ...agent, model: agent.model === 'default' ? '' : agent.model, capabilities: [...agent.capabilities], tools: [...agent.tools] })
+    setDraft({ ...agent, capabilities: [...agent.capabilities], tools: [...agent.tools] })
     setCapabilityText(agent.capabilities.join(', '))
     setToolText(agent.tools.join(', '))
     setCreating(isNew)
@@ -62,7 +62,7 @@ function AgentSettings() {
   function create() {
     select({
       id: `agent-${crypto.randomUUID().slice(0, 8)}`, name: '', role: 'developer',
-      capabilities: ['develop'], enabled: true, version: 1, prompt: '', model: '',
+      capabilities: ['develop'], enabled: true, version: 1, prompt: '', model: 'default',
       tools: ['read_project', 'knowledge_search', 'candidate_diff'],
     }, true)
   }
@@ -89,7 +89,7 @@ function AgentSettings() {
       const payload = {
         id: draft.id, name: draft.name.trim(), role: draft.role,
         capabilities: selectedCapabilities, enabled: draft.enabled, prompt: draft.prompt,
-        model: draft.model.trim() || 'default', tools: selectedTools,
+        model: 'default', tools: selectedTools,
       }
       const saved = await api<Agent>(creating ? '/agents' : `/agents/${encodeURIComponent(draft.id)}`, {
         method: creating ? 'POST' : 'PUT', body: JSON.stringify(payload),
@@ -137,11 +137,11 @@ function AgentSettings() {
           <label>角色<select value={draft.role} disabled={saving} onChange={event => setDraft({ ...draft, role: event.target.value })}>{Object.entries(roles).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
         </div>
         <label>能力标签<span>可选 plan、develop、test、review、fix，用逗号分隔。</span><input required disabled={saving} value={capabilityText} onChange={event => setCapabilityText(event.target.value)} /></label>
-        <label>模型<span>留空或填写 default，使用工作区配置的模型。</span><input maxLength={100} disabled={saving} value={draft.model} placeholder="工作区默认模型" onChange={event => setDraft({ ...draft, model: event.target.value })} /></label>
+        <p className="task-note">真实运行统一使用 DeepSeek 官方 deepseek-flash。</p>
         <label>允许使用的工具<span>read_project、knowledge_search、candidate_diff、run_acceptance，用逗号分隔；留空表示不开放工具。</span><input disabled={saving} value={toolText} onChange={event => setToolText(event.target.value)} /></label>
         <label>角色提示词<textarea maxLength={12000} disabled={saving} value={draft.prompt} onChange={event => setDraft({ ...draft, prompt: event.target.value })} rows={8} /></label>
         <div className="form-actions"><span>{creating ? '将创建 v1' : `将保存为 v${draft.version + 1}，历史版本保留`}</span><button className="primary-button" disabled={saving || !draft.name.trim()}>{saving ? '正在保存…' : '保存配置'}</button></div>
-      </form> : <div className="agent-form"><div className="empty"><strong>选择一位协作成员</strong><p>查看和编辑它的职责、提示词、模型与工具权限。日常使用可以保留现有配置。</p></div></div>}
+      </form> : <div className="agent-form"><div className="empty"><strong>选择一位协作成员</strong><p>查看和编辑它的职责、提示词与工具权限。</p></div></div>}
     </div>
   </section>
 }

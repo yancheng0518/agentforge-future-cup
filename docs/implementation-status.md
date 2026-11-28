@@ -1,6 +1,10 @@
-# 实施状态 · 2026-11-09
+# 实施状态
 
-## 最新：第三方依赖 Web 工程与浏览器预览
+## 2026-11-28 · DeepSeek 官方接入
+
+真实工作流现由服务端直连 `https://api.deepseek.com` 的 `deepseek-flash`。部署方创建自己的 DeepSeek 官方 API Key，以 `DEEPSEEK_API_KEY` 提供。官方线路的工具调用与 JSON 协议已经实测通过。历史模型评测按原用例与验收重新采集，本文下方保留对应原阶段记录。 [模型接入](model-access.md) · [部署与复现](deploy-and-reproduce.md)
+
+## 2026-11-09 · 第三方依赖 Web 工程与浏览器预览
 
 - 已支持固定版本 PyPI wheels 的 Python Web 项目，冻结传递依赖、锁、镜像与运行配置；主 Agent 可按需分派子任务或使用 HTTP 工具。候选服务只在 Docker 内执行，浏览器通过独立 origin 的 iframe 展示实际页面。当前仍不支持任意 npm 工程或生产部署。
 - 自然 Flask 看板任务由界面提交，主 Agent 自行分为两个并行任务：14/14 生成验收、12/12 维护者独立 HTTP 复核通过，发布 v2。10 次请求、131,918 tokens、2 次格式重试，0 自然候选失败；本次主 Agent 未选择 HTTP 工具，不能以验收请求冒充模型工具调用。

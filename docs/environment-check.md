@@ -2,7 +2,7 @@
 
 检查日期：2026-11-08（Asia/Shanghai）。此记录区分本机观察、外部 API 实测与尚未验证项，不把模拟适配器或 mock 测试视为比赛真实闭环。
 
-**最新更新：** 下文保留初次检查历史。WSL 3.0.3、`AgentForge` Ubuntu 22.04 与 Docker Engine 29.9.3 已真实安装，容器边界和验收探针通过。用户充值后模型列表已返回 8 条，原 Pro 渠道返回 503，改用列表中的 `deepseek-v4.1-flash` 后完成真实工具往返、JSON、开发首轮通过，以及明示合成缺陷的真实修正/再验收。见 [安装记录](sandbox-setup.md)、[运行证据](runtime-evidence.md) 和 [最新状态](implementation-status.md)。此前“未安装”“新 Key 仍 403”均为历史快照，不是当前结论。
+当前部署使用部署方自备的 DeepSeek 官方 `DEEPSEEK_API_KEY`，详见 [模型接入说明](model-access.md)。下文记录赛方网关接入与早期环境检查。该阶段安装了 WSL 3.0.3、`AgentForge` Ubuntu 22.04 与 Docker Engine 29.9.3，并保留容器边界、模型限制和首次修正结果。 [安装记录](sandbox-setup.md) · [阶段运行证据](runtime-evidence.md) · [实施状态](implementation-status.md)
 
 ## 已观察到的本机条件
 

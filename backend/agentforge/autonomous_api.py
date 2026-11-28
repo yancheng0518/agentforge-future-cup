@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .autonomous import AutonomousEngine
 from .autonomous_admission import AdmissionUnavailable
-from .runtime import Runtime
+from .runtime import MODEL_KEY_REQUIRED, Runtime
 from .autonomous_sandbox import _sources
 from .storage import Store
 
@@ -43,8 +43,10 @@ def mount_autonomous(app, root, data_dir):
     @router.post("/requests", status_code=201)
     async def create_request(body: AutonomousRequestInput):
         health = await runtime.health()
-        if not health["model"]["configured"] or not health["sandbox"]["available"]:
-            raise HTTPException(409, "需要真实模型配置和 Docker 才能启动；不会切换为模拟执行")
+        if not health["model"]["configured"]:
+            raise HTTPException(409, MODEL_KEY_REQUIRED)
+        if not health["sandbox"]["available"]:
+            raise HTTPException(409, "动态运行需要可用的 Docker 隔离环境。")
         try:
             run = engine.submit_admitted("request", lambda run_id: engine.create_run_from_requirement(
                 body.requirement, body.budget, run_id=run_id))
@@ -57,8 +59,10 @@ def mount_autonomous(app, root, data_dir):
     @router.post("/runs", status_code=201)
     async def create(body: AutonomousRunInput):
         health = await runtime.health()
-        if not health["model"]["configured"] or not health["sandbox"]["available"]:
-            raise HTTPException(409, "动态运行需要真实模型配置和 Docker；不会切换模拟或主机执行")
+        if not health["model"]["configured"]:
+            raise HTTPException(409, MODEL_KEY_REQUIRED)
+        if not health["sandbox"]["available"]:
+            raise HTTPException(409, "动态运行需要可用的 Docker 隔离环境。")
         try:
             provenance = body.bundle.get("provenance")
             web = provenance.get("web") if isinstance(provenance, dict) else None

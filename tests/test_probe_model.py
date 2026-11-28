@@ -1,12 +1,13 @@
 """Probe error evidence tests; no real credentials or model network requests."""
 import contextlib
+from copy import deepcopy
 import importlib.util
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import urllib.error
 
 
@@ -49,6 +50,12 @@ class ProbeDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("provider_error_message", result)
         self.assertNotIn("provider_error_code", result)
 
+    def test_official_http_statuses_take_precedence_over_response_text(self):
+        for status, category in ((401, "credential_or_authorization"), (402, "quota_or_balance"), (429, "rate_limited")):
+            with self.subTest(status=status):
+                result = probe.http_diagnostics(http_error(status, {"error": {"message": "No available channel for model"}}))
+                self.assertEqual(result["error_category"], category)
+
 
 class ProbeEvidenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_http_failure_writes_safe_evidence_without_claiming_protocol_success(self):
@@ -76,6 +83,36 @@ class ProbeEvidenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(evidence["json_verified"])
             self.assertNotIn(secret, output.read_text(encoding="utf-8") + stdout.getvalue())
             runtime._post.assert_called_once()
+
+    async def test_official_probe_preserves_tool_results_and_disables_thinking(self):
+        runtime = MagicMock(settings={"api_key": "fixture-key", "base_url": "https://api.deepseek.com", "model": "deepseek-flash"})
+        tool_call = {"id": "controlled-call", "type": "function", "function": {"name": "read_project", "arguments": "{}"}}
+        responses = iter([
+            {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [tool_call]}}], "usage": {"total_tokens": 2}},
+            {"choices": [{"message": {"content": '{"file":"todo.py","ok":true}'}}], "usage": {"total_tokens": 3}},
+        ])
+        captured = []
+
+        def send(payload):
+            captured.append(deepcopy(payload))
+            return next(responses)
+
+        runtime._post.side_effect = send
+        runtime.read_project = AsyncMock(return_value={"files": [{"path": "todo.py"}]})
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "probe.json"
+            with patch.object(probe, "Runtime", return_value=runtime), patch.object(probe.sys, "argv", ["probe_model.py", "--output", str(output)]), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(await probe.main(), 0)
+            evidence = json.loads(output.read_text(encoding="utf-8"))
+        first, second = captured
+        self.assertEqual(first["tool_choice"], {"type": "function", "function": {"name": "read_project"}})
+        self.assertEqual(second["tool_choice"], "none")
+        self.assertEqual(second["tools"], first["tools"])
+        self.assertEqual(second["response_format"], {"type": "json_object"})
+        self.assertEqual(second["messages"][-1]["tool_call_id"], tool_call["id"])
+        self.assertTrue(all(payload["thinking"] == {"type": "disabled"} for payload in captured))
+        self.assertTrue(evidence["passed"])
+        self.assertEqual(evidence["total_tokens"], 5)
 
 
 if __name__ == "__main__":
