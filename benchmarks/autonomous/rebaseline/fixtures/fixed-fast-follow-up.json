@@ -1,0 +1,109 @@
+{
+  "id": "fast-follow-up",
+  "kind": "python",
+  "name": "目录整理与快速后继",
+  "requirement": "补全人员目录的清洗、分组计数、展示和总览。normalize.clean_names(names) 去掉两端空格和空名称，对清洗后完全相同的名称去重并保持首次顺序。catalog.group_counts(names) 忽略空名称并按小写首字符计数。report.display_names(names) 复用 clean_names，按顺序将名称大写并以逗号加空格连接。workflow.summarize(names) 返回 display 和 groups，分组使用清洗后的名称。仅修改四个既有 Python 文件并保留函数签名。",
+  "base_files": {
+    "normalize.py": "def clean_names(names):\n    raise NotImplementedError\n",
+    "catalog.py": "def group_counts(names):\n    raise NotImplementedError\n",
+    "report.py": "def display_names(names):\n    raise NotImplementedError\n",
+    "workflow.py": "def summarize(names):\n    raise NotImplementedError\n"
+  },
+  "public_acceptance": "import unittest\nfrom bridge import call\n\nclass PublicAcceptance(unittest.TestCase):\n    def test_normalized_and_grouped(self):\n        self.assertEqual(call('workflow', 'summarize', [' Ada ', 'Ann', 'Ada', '', 'Bo']), {'display': 'ADA, ANN, BO', 'groups': {'a': 2, 'b': 1}})\n\n    def test_empty(self):\n        self.assertEqual(call('workflow', 'summarize', [' ', '']), {'display': '', 'groups': {}})\n\n    def test_catalog_case_and_spaces(self):\n        self.assertEqual(call('catalog', 'group_counts', ['  Ada ', 'al', 'Zed', ' ']), {'a': 2, 'z': 1})\n",
+  "graph": [
+    {
+      "id": "normalize",
+      "title": "清洗目录",
+      "instructions": "实现 clean_names。",
+      "depends_on": [],
+      "read_paths": [
+        "normalize.py"
+      ],
+      "write_paths": [
+        "normalize.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "normalize-contract"
+      ],
+      "acceptance_refs": [
+        "test_normalized_and_grouped",
+        "test_empty",
+        "test_catalog_case_and_spaces"
+      ]
+    },
+    {
+      "id": "catalog",
+      "title": "目录分组",
+      "instructions": "实现 group_counts。",
+      "depends_on": [],
+      "read_paths": [
+        "catalog.py"
+      ],
+      "write_paths": [
+        "catalog.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "catalog-contract"
+      ],
+      "acceptance_refs": [
+        "test_normalized_and_grouped",
+        "test_empty",
+        "test_catalog_case_and_spaces"
+      ]
+    },
+    {
+      "id": "report",
+      "title": "生成显示文本",
+      "instructions": "调用 normalize.clean_names，按需求生成大写展示。",
+      "depends_on": [
+        "normalize"
+      ],
+      "read_paths": [
+        "normalize.py",
+        "report.py"
+      ],
+      "write_paths": [
+        "report.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "report-contract"
+      ],
+      "acceptance_refs": [
+        "test_normalized_and_grouped",
+        "test_empty",
+        "test_catalog_case_and_spaces"
+      ]
+    },
+    {
+      "id": "workflow",
+      "title": "合成目录总览",
+      "instructions": "组合 display_names 与基于清洗结果的 group_counts。",
+      "depends_on": [
+        "normalize",
+        "catalog",
+        "report"
+      ],
+      "read_paths": [
+        "normalize.py",
+        "catalog.py",
+        "report.py",
+        "workflow.py"
+      ],
+      "write_paths": [
+        "workflow.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "workflow-contract"
+      ],
+      "acceptance_refs": [
+        "test_normalized_and_grouped",
+        "test_empty",
+        "test_catalog_case_and_spaces"
+      ]
+    }
+  ]
+}

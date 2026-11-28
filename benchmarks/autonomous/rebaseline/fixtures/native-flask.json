@@ -1,0 +1,26 @@
+{
+  "id": "flask-work-items",
+  "kind": "web",
+  "name": "工作项看板维护",
+  "web": {"entrypoint": "app.py", "requirements": ["Flask==3.1.3"], "dependency_slot": "flask-runtime"},
+  "base_files": {
+    "app.py": "import json\nimport os\nfrom pathlib import Path\n\nfrom flask import Flask, jsonify\n\napp = Flask(__name__)\nDATA_FILE = Path(os.getenv('AGENTFORGE_DATA_DIR', '/data')) / 'tasks.json'\n\ndef load_tasks():\n    if not DATA_FILE.exists():\n        return []\n    return json.loads(DATA_FILE.read_text(encoding='utf-8'))\n\ndef save_tasks(tasks):\n    DATA_FILE.write_text(json.dumps(tasks, ensure_ascii=False), encoding='utf-8')\n\n@app.get('/health')\ndef health():\n    return jsonify({'status': 'ok'})\n\n@app.get('/')\ndef index():\n    return '<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>工作项看板</title><h1>工作项看板</h1></html>'\n\nif __name__ == '__main__':\n    app.run(host='127.0.0.1', port=int(os.getenv('PORT', '8080')), debug=False, use_reloader=False)\n"
+  },
+  "base_acceptance": "import unittest\nfrom web_bridge import request\n\nclass BaselineAcceptance(unittest.TestCase):\n    def test_health(self):\n        result = request('GET', '/health')\n        self.assertEqual(result['status'], 200)\n        self.assertEqual(result['json'], {'status': 'ok'})\n",
+  "rounds": [
+    {
+      "id": "flask-crud-filter",
+      "base_version": 1,
+      "saved_version": 2,
+      "requirement": "保留 /、/health 和已有 tasks.json 数据，以 app.py 的读写函数存储列表。新增 GET /api/tasks，按 id 升序返回全部项目，支持 ?done=all、true、false，默认 all，非法值 400。POST /api/tasks 接受 JSON title（去首尾空格后非空），新 id 用已有最大 id 加一，done 默认 false，返回 id/title/done 和 HTTP 201。PATCH /api/tasks/<int:id> 接受有效 title 和/或布尔 done 更新，其余字段保留，返回 HTTP 200 和更新对象。无该 id 返回 404，无效输入返回 400。根页面保留工作项看板标题，并提供分别调用列表、新增、编辑和状态筛选的最小界面。仅修改 app.py，无新增依赖。",
+      "public_acceptance": "import unittest\nfrom web_bridge import request\n\nclass RoundOneAcceptance(unittest.TestCase):\n    def test_post_patch_and_filter(self):\n        created = request('POST', '/api/tasks', json={'title': '  提交工单  '})\n        self.assertEqual(created['status'], 201)\n        key = created['json']['id']\n        self.assertEqual(created['json']['title'], '提交工单')\n        self.assertFalse(created['json']['done'])\n        updated = request('PATCH', '/api/tasks/' + str(key), json={'title': '完成工单', 'done': True})\n        self.assertEqual(updated['status'], 200)\n        self.assertEqual(updated['json'], {'id': key, 'title': '完成工单', 'done': True})\n        filtered = request('GET', '/api/tasks?done=true')\n        self.assertIn(key, [row['id'] for row in filtered['json']])\n\n    def test_invalid_done(self):\n        self.assertEqual(request('GET', '/api/tasks?done=maybe')['status'], 400)\n"
+    },
+    {
+      "id": "flask-status-summary",
+      "base_version": 2,
+      "saved_version": 3,
+      "requirement": "保留已发布版本的 /health、页面、增改、排序和状态筛选，继续读取 V2 产生的同格式 tasks.json。增加 GET /api/tasks/summary，返回对象，键恰为 total、completed、pending，值是非负整数，按当前持久化事项计算且 completed+pending=total。空表三个值均为 0，新增或修改状态后请求即时返回新值。看板显示这三个实时数字。只修改 app.py，不更换数据格式、目录或依赖。",
+      "public_acceptance": "import unittest\nfrom web_bridge import request\n\nclass RoundTwoAcceptance(unittest.TestCase):\n    def test_summary_tracks_api_changes(self):\n        response = request('GET', '/api/tasks/summary')\n        self.assertEqual(response['status'], 200)\n        before = response['json']\n        self.assertEqual(set(before), {'total', 'completed', 'pending'})\n        self.assertEqual(before['total'], before['completed'] + before['pending'])\n        made = request('POST', '/api/tasks', json={'title': '统计工单'})\n        self.assertEqual(made['status'], 201)\n        key = made['json']['id']\n        changed = request('PATCH', '/api/tasks/' + str(key), json={'done': True})\n        self.assertEqual(changed['status'], 200)\n        after = request('GET', '/api/tasks/summary')['json']\n        self.assertEqual(after['total'], before['total'] + 1)\n        self.assertEqual(after['completed'], before['completed'] + 1)\n        self.assertEqual(after['pending'], before['pending'])\n"
+    }
+  ]
+}

@@ -1,0 +1,109 @@
+{
+  "id": "uneven-inventory",
+  "kind": "python",
+  "name": "不均衡库存分支",
+  "requirement": "实现库存扫描。parse_items.parse_rows(rows) 读取 sku,qty 文本，跳过空行、清理并大写 SKU、累加重复记录，空 SKU、非整数或负数抛 ValueError。stock.count_nonzero(stock) 返回数量大于零的 SKU 数。alerts.low_stock(stock, threshold) 返回数量严格低于阈值的 SKU 升序列表，负阈值抛 ValueError；alerts.alerts_from_rows(rows, threshold) 通过 parse_rows 调用 low_stock。summary.inventory_report(rows, threshold) 返回 nonzero 和 low，复用前述模块。仅修改四个既有文件。",
+  "base_files": {
+    "parse_items.py": "def parse_rows(rows):\n    raise NotImplementedError\n",
+    "stock.py": "def count_nonzero(stock):\n    raise NotImplementedError\n",
+    "alerts.py": "def low_stock(stock, threshold):\n    raise NotImplementedError\n\ndef alerts_from_rows(rows, threshold):\n    raise NotImplementedError\n",
+    "summary.py": "def inventory_report(rows, threshold):\n    raise NotImplementedError\n"
+  },
+  "public_acceptance": "import unittest\nfrom bridge import call\n\nclass PublicAcceptance(unittest.TestCase):\n    def test_total_and_low_items(self):\n        rows = ['a,1', ' A ,2', 'b,0', 'c,8', '']\n        self.assertEqual(call('summary', 'inventory_report', rows, 4), {'nonzero': 2, 'low': ['A', 'B']})\n\n    def test_empty(self):\n        self.assertEqual(call('summary', 'inventory_report', [], 0), {'nonzero': 0, 'low': []})\n\n    def test_strict_cutoff(self):\n        self.assertEqual(call('alerts', 'alerts_from_rows', [' b,1 ', ' A,3 ', 'c,4'], 3), ['B'])\n",
+  "graph": [
+    {
+      "id": "parse",
+      "title": "解析库存输入",
+      "instructions": "实现 parse_rows 的解析与校验。",
+      "depends_on": [],
+      "read_paths": [
+        "parse_items.py"
+      ],
+      "write_paths": [
+        "parse_items.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "parse-contract"
+      ],
+      "acceptance_refs": [
+        "test_total_and_low_items",
+        "test_empty",
+        "test_strict_cutoff"
+      ]
+    },
+    {
+      "id": "stock",
+      "title": "非零库存汇总",
+      "instructions": "实现 count_nonzero。",
+      "depends_on": [],
+      "read_paths": [
+        "stock.py"
+      ],
+      "write_paths": [
+        "stock.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "stock-contract"
+      ],
+      "acceptance_refs": [
+        "test_total_and_low_items",
+        "test_empty",
+        "test_strict_cutoff"
+      ]
+    },
+    {
+      "id": "alerts",
+      "title": "生成库存预警",
+      "instructions": "实现 low_stock 以及复用解析器的 alerts_from_rows。",
+      "depends_on": [
+        "parse"
+      ],
+      "read_paths": [
+        "parse_items.py",
+        "alerts.py"
+      ],
+      "write_paths": [
+        "alerts.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "alerts-contract"
+      ],
+      "acceptance_refs": [
+        "test_total_and_low_items",
+        "test_empty",
+        "test_strict_cutoff"
+      ]
+    },
+    {
+      "id": "summary",
+      "title": "组合库存报告",
+      "instructions": "用既有解析、库存和预警 API 合成报告。",
+      "depends_on": [
+        "parse",
+        "stock",
+        "alerts"
+      ],
+      "read_paths": [
+        "parse_items.py",
+        "stock.py",
+        "alerts.py",
+        "summary.py"
+      ],
+      "write_paths": [
+        "summary.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "summary-contract"
+      ],
+      "acceptance_refs": [
+        "test_total_and_low_items",
+        "test_empty",
+        "test_strict_cutoff"
+      ]
+    }
+  ]
+}

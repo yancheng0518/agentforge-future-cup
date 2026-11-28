@@ -1,0 +1,6 @@
+{
+  "id": "standalone-duration",
+  "kind": "standalone",
+  "name": "独立需求入口",
+  "requirement": "在 duration.py 创建标准库 Python 函数 summarize_minutes(entries)。输入是若干 `类别:分钟` 字符串，按第一次出现的类别顺序累加分钟数并返回字典，忽略空行、清理空格。分钟数必须为非负整数。类别为空、缺分隔符或非整数均抛 ValueError。空列表返回空字典。仅创建 duration.py。"
+}

@@ -1,0 +1,82 @@
+{
+  "id": "independent-quote",
+  "kind": "python",
+  "name": "独立商品与配送分支",
+  "requirement": "实现订单报价。每项是含 units 和 unit_price_cents 的字典，数量为正整数，单价为非负整数，非法值抛 ValueError。pricing.subtotal(lines) 返回商品合计，空单返回 0。delivery.shipping_cents(zone, units) 按 local 每件 200 分、remote 每件 500 分计费，零件配送为 0，未知地区或负数抛 ValueError。quote.quote(lines, zone) 复用两模块并返回 subtotal_cents、shipping_cents 和 total_cents。仅修改三个既有 Python 文件。",
+  "base_files": {
+    "pricing.py": "def subtotal(lines):\n    raise NotImplementedError\n",
+    "delivery.py": "def shipping_cents(zone, units):\n    raise NotImplementedError\n",
+    "quote.py": "def quote(lines, zone):\n    raise NotImplementedError\n"
+  },
+  "public_acceptance": "import unittest\nfrom bridge import call\n\nclass PublicAcceptance(unittest.TestCase):\n    def test_small_order(self):\n        rows = [{'units': 2, 'unit_price_cents': 1500}]\n        self.assertEqual(call('quote', 'quote', rows, 'local'), {'subtotal_cents': 3000, 'shipping_cents': 400, 'total_cents': 3400})\n\n    def test_empty_order(self):\n        self.assertEqual(call('quote', 'quote', [], 'remote'), {'subtotal_cents': 0, 'shipping_cents': 0, 'total_cents': 0})\n\n    def test_remote_rate(self):\n        self.assertEqual(call('delivery', 'shipping_cents', 'remote', 2), 1000)\n",
+  "graph": [
+    {
+      "id": "pricing",
+      "title": "商品小计",
+      "instructions": "按项目合同实现 subtotal。",
+      "depends_on": [],
+      "read_paths": [
+        "pricing.py"
+      ],
+      "write_paths": [
+        "pricing.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "pricing-contract"
+      ],
+      "acceptance_refs": [
+        "test_small_order",
+        "test_empty_order",
+        "test_remote_rate"
+      ]
+    },
+    {
+      "id": "delivery",
+      "title": "配送计费",
+      "instructions": "按项目合同实现 shipping_cents。",
+      "depends_on": [],
+      "read_paths": [
+        "delivery.py"
+      ],
+      "write_paths": [
+        "delivery.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "delivery-contract"
+      ],
+      "acceptance_refs": [
+        "test_small_order",
+        "test_empty_order",
+        "test_remote_rate"
+      ]
+    },
+    {
+      "id": "quote",
+      "title": "合成报价",
+      "instructions": "复用已完成的商品和配送函数合成报价。",
+      "depends_on": [
+        "pricing",
+        "delivery"
+      ],
+      "read_paths": [
+        "pricing.py",
+        "delivery.py",
+        "quote.py"
+      ],
+      "write_paths": [
+        "quote.py"
+      ],
+      "priority": 1,
+      "objective_ids": [
+        "quote-contract"
+      ],
+      "acceptance_refs": [
+        "test_small_order",
+        "test_empty_order",
+        "test_remote_rate"
+      ]
+    }
+  ]
+}

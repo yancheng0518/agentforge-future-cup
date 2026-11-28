@@ -1,0 +1,79 @@
+{
+  "tasks": [
+    {
+      "id": "invoice-chain",
+      "kind": "python",
+      "name": "长依赖链的发票处理",
+      "requirement": "完成发票导入链。invoice_parse.parse(raw) 解析 `SKU,数量,单价分` 文本，跳过空行并保留行顺序，返回每行含 sku、units、unit_price_cents 的字典列表，空 SKU、非整数、数量≤0 或价格<0 抛 ValueError。invoice_lines.normalize(lines) 将 SKU 去两端空格并大写，返回新列表。invoice_totals.aggregate(lines) 返回 line_count、unique_skus、total_cents。invoice_report.report(raw) 依次调用前三步返回汇总。只修改既有 Python 文件，不依赖外部库。",
+      "base_files": {
+        "invoice_parse.py": "def parse(raw):\n    raise NotImplementedError\n",
+        "invoice_lines.py": "def normalize(lines):\n    raise NotImplementedError\n",
+        "invoice_totals.py": "def aggregate(lines):\n    raise NotImplementedError\n",
+        "invoice_report.py": "def report(raw):\n    raise NotImplementedError\n"
+      },
+      "public_acceptance": "import unittest\nfrom bridge import call\n\nclass PublicAcceptance(unittest.TestCase):\n    def test_chain(self):\n        raw = ' pen ,2,100\\nPEN,1,200\\n\\nbook,1,300'\n        self.assertEqual(call('invoice_report', 'report', raw), {'line_count': 3, 'unique_skus': 2, 'total_cents': 700})\n",
+      "allowed_write_paths": [
+        "invoice_parse.py",
+        "invoice_lines.py",
+        "invoice_totals.py",
+        "invoice_report.py"
+      ]
+    },
+    {
+      "id": "shared-interface",
+      "kind": "python",
+      "name": "共享优先级接口迁移",
+      "requirement": "统一优先级接口。priority.normalize_priority(value) 接受 high/medium/low（忽略大小写和首尾空格）和整数或数字字符串 1/2/3，分别返回整数 1/2/3，其他值抛 ValueError。inbox.inbox_label(priority) 仍返回 `P数字`。sort_queue.sort_tickets(tickets) 按优先级数字升序稳定排序，返回新列表、不改动原条目。两个调用模块共用 priority 函数。只修改三个现有文件。",
+      "base_files": {
+        "priority.py": "def normalize_priority(value):\n    return {'high': '1', 'medium': '2', 'low': '3'}[value]\n",
+        "inbox.py": "from priority import normalize_priority\n\ndef inbox_label(priority):\n    return 'P' + normalize_priority(priority)\n",
+        "sort_queue.py": "from priority import normalize_priority\n\ndef sort_tickets(tickets):\n    return sorted(tickets, key=lambda ticket: normalize_priority(ticket['priority']))\n"
+      },
+      "public_acceptance": "import unittest\nfrom bridge import call\n\nclass PublicAcceptance(unittest.TestCase):\n    def test_new_and_old_inputs(self):\n        self.assertEqual(call('priority', 'normalize_priority', ' HIGH '), 1)\n        self.assertEqual(call('inbox', 'inbox_label', 2), 'P2')\n\n    def test_stable_sort(self):\n        rows = [{'id': 'a', 'priority': 'low'}, {'id': 'b', 'priority': 1}, {'id': 'c', 'priority': 'high'}]\n        self.assertEqual([row['id'] for row in call('sort_queue', 'sort_tickets', rows)], ['b', 'c', 'a'])\n\n    def test_existing_low_label(self):\n        self.assertEqual(call('inbox', 'inbox_label', 'low'), 'P3')\n",
+      "allowed_write_paths": [
+        "priority.py",
+        "inbox.py",
+        "sort_queue.py"
+      ]
+    },
+    {
+      "id": "ledger-cli-rule",
+      "kind": "python",
+      "name": "记账命令行规则修复",
+      "requirement": "修复 ledger_cli.py 的 summarize(entries, category)。每项含 category 和 amount_cents，过滤匹配类别后对整数分求和。category 为 all 时统计所有条目，类别忽略首尾空格和大小写，未知类别返回 0。保留现有调用接口和不修改输入行为。",
+      "base_files": {
+        "ledger_cli.py": "def summarize(entries, category):\n    return sum(row['amount_cents'] for row in entries)\n"
+      },
+      "public_acceptance": "import unittest\nfrom bridge import call\n\nclass PublicAcceptance(unittest.TestCase):\n    def test_filter(self):\n        rows = [{'category': 'food', 'amount_cents': 100}, {'category': 'bus', 'amount_cents': 300}]\n        self.assertEqual(call('ledger_cli', 'summarize', rows, ' BUS '), 300)\n        self.assertEqual(call('ledger_cli', 'summarize', rows, 'all'), 400)\n\n    def test_unmatched(self):\n        self.assertEqual(call('ledger_cli', 'summarize', [{'category': 'food', 'amount_cents': 100}], 'books'), 0)\n\n    def test_empty(self):\n        self.assertEqual(call('ledger_cli', 'summarize', [], 'all'), 0)\n",
+      "allowed_write_paths": [
+        "ledger_cli.py"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "boundary-subtract",
+      "base_task": "coupled-arithmetic",
+      "category": "boundary_input",
+      "candidate_patch": {
+        "arithmetic.py": "def add(a, b):\n    return a + b\n\ndef subtract(a, b):\n    return abs(a - b)\n"
+      }
+    },
+    {
+      "id": "cli-category-rule",
+      "base_task": "ledger-cli-rule",
+      "category": "business_rule",
+      "candidate_patch": {
+        "ledger_cli.py": "def summarize(entries, category):\n    return sum(row['amount_cents'] for row in entries)\n"
+      }
+    },
+    {
+      "id": "shared-priority-regression",
+      "base_task": "shared-interface",
+      "category": "cross_module_regression",
+      "candidate_patch": {
+        "priority.py": "def normalize_priority(value):\n    text = str(value).strip().lower()\n    code = {'high': 1, 'medium': 2, 'low': 3, '1': 1, '2': 2, '3': 3}.get(text)\n    if code is None:\n        raise ValueError('invalid priority')\n    return code\n"
+      }
+    }
+  ]
+}

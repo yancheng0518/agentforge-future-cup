@@ -1,0 +1,13 @@
+{
+  "id": "persistent-ledger",
+  "kind": "python",
+  "name": "可持久记账工单",
+  "requirement": "实现标准库 Python 两模块记账。ledger_store.import_entries(filename, rows) 将 `{id, amount_cents, note}` 行导入 AGENTFORGE_DATA_DIR 下的 JSON 文件，验收容器未配置该变量时用容器内 /tmp。要求 id 非空，金额为整数分，保留最初插入顺序；同 id 导入更新原位置，返回完整列表。ledger_store.update_entry(filename, entry_id, amount_cents, note) 修改已有项并返回该项，找不到抛 ValueError 且数据不变。ledger_store.list_entries(filename) 重新读取持久文件，文件不存在时返回空列表。filename 只允许单一文件名，不允许目录、绝对路径或 `..`。ledger_report.total_cents(rows) 独立实现整型金额求和，空列表为 0。只修改两个既有文件。",
+  "base_files": {
+    "ledger_store.py": "from pathlib import Path\nimport os\n\nDATA_DIR = Path(os.getenv('AGENTFORGE_DATA_DIR', '/tmp'))\n\ndef import_entries(filename, rows):\n    raise NotImplementedError\n\ndef update_entry(filename, entry_id, amount_cents, note):\n    raise NotImplementedError\n\ndef list_entries(filename):\n    return []\n",
+    "ledger_report.py": "def total_cents(rows):\n    raise NotImplementedError\n"
+  },
+  "base_acceptance": "import unittest\nfrom bridge import call\n\nclass BaselineAcceptance(unittest.TestCase):\n    def test_missing_file_is_empty(self):\n        self.assertEqual(call('ledger_store', 'list_entries', 'public-missing.json'), [])\n",
+  "public_acceptance": "import unittest\nfrom bridge import call\n\nclass PublicAcceptance(unittest.TestCase):\n    def test_persists_changes(self):\n        row = {'id': 'bus', 'amount_cents': 500, 'note': 'trip'}\n        self.assertEqual(call('ledger_store', 'import_entries', 'public-ledger.json', [row]), [row])\n        changed = {'id': 'bus', 'amount_cents': 300, 'note': 'edited'}\n        self.assertEqual(call('ledger_store', 'update_entry', 'public-ledger.json', 'bus', 300, 'edited'), changed)\n        self.assertEqual(call('ledger_store', 'list_entries', 'public-ledger.json'), [changed])\n        self.assertEqual(call('ledger_report', 'total_cents', [changed]), 300)\n",
+  "allowed_write_paths": ["ledger_store.py", "ledger_report.py"]
+}
