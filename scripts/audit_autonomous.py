@@ -17,7 +17,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
-from agentforge.runtime import Runtime
+from agentforge.autonomous_sandbox import read_candidate_snapshot
+from agentforge.collaboration_contract import ROLLING_POLICY
+from agentforge.runtime import Runtime, RuntimeErrorSafe
 
 
 def canonical(value):
@@ -42,6 +44,22 @@ def _contained(base, relative):
 
 def _read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def _read_candidate_snapshot(base, identity):
+    if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{64}", identity):
+        raise ValueError("Invalid candidate snapshot identity")
+    path = _contained(base, f"candidate_snapshots/{identity}.json")
+    if path.stat().st_nlink != 1:
+        raise ValueError("Candidate snapshot is a hard link")
+    try:
+        return read_candidate_snapshot(path, identity)
+    except RuntimeErrorSafe as exc:
+        raise ValueError("Candidate snapshot does not contain valid source files") from exc
+
+
+def _normalize_source_text(sources):
+    return {path: content.replace("\r\n", "\n").replace("\r", "\n") for path, content in sources.items()}
 
 
 def _read_database(data_dir):
@@ -234,27 +252,49 @@ def _project_configuration(run, records, events, check):
 
 def _project_actions(run, records, events, base, counts, check, warning):
     """Replay evidence boundaries, not Python code or model decisions."""
+    rolling = run.get("execution_policy") == ROLLING_POLICY
     current = deepcopy_json((run.get("bundle") or {}).get("files", run["project_context"]["files"]))
+    if rolling:
+        current = _normalize_source_text(current)
     current_hash, verified = digest(canonical(current)), None
+    last_committed_snapshot = None
     active, pending, interrupted = None, None, False
     origin, source_history_complete = "imported_baseline", True
     outcomes = set()
     workers = {r.get("task_id"): r.get("output", {}) for r in records if r.get("role") == "worker" and r.get("status") == "accepted"}
+    committed_workers = (
+        {task["id"]: task for task in run.get("task_graph", ()) if task.get("status") == "succeeded"}
+        if rolling else {}
+    )
+    worker_receipts = set()
     web = run["project_context"].get("web")
     allowed = {"read_file", "search_project", "http_request" if web else "run_application"}
     seeded = (run.get("bundle") or {}).get("provenance", {}).get("kind") == "seeded_defect"
 
     def applied(patch, proposal, label):
-        nonlocal current, current_hash
-        snapshot = _read_json(_contained(base, patch["snapshot"]))
+        nonlocal current, current_hash, last_committed_snapshot
+        if rolling:
+            proposal = _normalize_source_text(proposal)
         expected = {**current, **proposal}
         expected_hash = digest(canonical(expected))
         changed = sorted(path for path in proposal if proposal[path] != current.get(path))
-        check(snapshot.get("action") == "applied", label + " is not backed by an applied source snapshot")
-        check(snapshot.get("files") == expected, label + " source snapshot differs from accepted file proposal")
-        check(snapshot.get("before_sha256") == current_hash, label + " snapshot before hash breaks source continuity")
-        check(snapshot.get("candidate_sha256") == patch.get("candidate_sha256") == expected_hash, label + " snapshot after hash mismatch")
-        check(snapshot.get("changed_paths") == changed, label + " snapshot changed paths mismatch")
+        if rolling:
+            identity = patch["candidate_sha256"]
+            snapshot = _read_candidate_snapshot(base, identity)
+            check(patch.get("snapshot") == f"candidate_snapshots/{identity}.json", label + " snapshot reference differs from candidate identity")
+            check(snapshot == expected and identity == expected_hash, label + " snapshot differs from accepted file proposal")
+            check(patch.get("before_sha256") == current_hash, label + " snapshot before hash breaks source continuity")
+            changed_files = [{"path": path, "sha256": digest(expected[path])} for path in changed]
+            check(patch.get("changed_files") == changed_files, label + " snapshot changed files differ from replay")
+            if changed:
+                last_committed_snapshot = expected_hash
+        else:
+            snapshot = _read_json(_contained(base, patch["snapshot"]))
+            check(snapshot.get("action") == "applied", label + " is not backed by an applied source snapshot")
+            check(snapshot.get("files") == expected, label + " source snapshot differs from accepted file proposal")
+            check(snapshot.get("before_sha256") == current_hash, label + " snapshot before hash breaks source continuity")
+            check(snapshot.get("candidate_sha256") == patch.get("candidate_sha256") == expected_hash, label + " snapshot after hash mismatch")
+            check(snapshot.get("changed_paths") == changed, label + " snapshot changed paths mismatch")
         current, current_hash = expected, expected_hash
         return changed
 
@@ -286,11 +326,18 @@ def _project_actions(run, records, events, base, counts, check, warning):
             outcomes.add(active.get("index"))
         elif kind == "task_result" and data.get("status") == "succeeded":
             task_id = data.get("id") or event.get("node_id")
+            if rolling:
+                check(data == committed_workers.get(task_id) and event.get("node_id") == task_id and task_id in workers,
+                      "Worker edit event differs from its committed task and accepted response")
+                check(task_id not in worker_receipts, "Worker edit has duplicate committed receipts")
+                worker_receipts.add(task_id)
             proposal = workers.get(task_id, {}).get("files", {})
             patch = data.get("result", {}).get("patch")
-            if patch:
-                applied(patch, proposal, "Worker edit")
-            if proposal:
+            changed = applied(patch, proposal, "Worker edit") if patch else []
+            if rolling:
+                check(patch is not None, "Committed Worker result lacks a candidate snapshot receipt")
+            edited = bool(changed) if rolling else bool(proposal)
+            if edited:
                 verified = None
                 origin = "natural_candidate"
         elif kind == "verification":
@@ -400,6 +447,10 @@ def _project_actions(run, records, events, base, counts, check, warning):
     if publication.get("status") == "failed":
         check(any(e.get("type") == "publication_failed" and e.get("data") == publication for e in events),
               "Failed publication lacks its retained failure event")
+    if rolling:
+        check(worker_receipts == set(committed_workers), "Committed project tasks differ from Worker edit receipts")
+        check(run.get("candidate_snapshot_sha256") == last_committed_snapshot,
+              "Candidate snapshot pointer differs from the last committed project edit")
     return {"replayed_candidate_sha256": current_hash, "source_history_complete": source_history_complete,
             "last_independent_verified_hash": verified,
             "publication": publication, "tool_results_are_acceptance": False}
@@ -415,7 +466,8 @@ def audit(data_dir, secret=""):
     issues, reports = [], []
     aggregate = Counter()
     aggregate_keys = ("runs", "succeeded_runs", "non_successful_runs", "model_calls", "known_tokens",
-                      "unknown_usage_calls", "format_retries", "protocol_failed_responses", "transport_failed_requests",
+                      "unknown_usage_calls", "provider_calls_started", "provider_429_calls", "unsent_calls",
+                      "format_retries", "protocol_failed_responses", "transport_failed_requests",
                       "cancelled_requests", "interrupted_requests", "controller_decisions", "decision_rejections",
                       "tasks", "failed_tasks", "verifications", "passed_verifications", "blocked_verifications",
                       "natural_candidate_failures", "input_baseline_failures", "seeded_baseline_failures",
@@ -477,6 +529,17 @@ def audit(data_dir, secret=""):
         for record in records:
             usage = record.get("usage", {}).get("total_tokens")
             known = record.get("usage_known") is True
+            transport_state = record.get("transport_state")
+            unsent = transport_state in ("cancelled_before_send", "failed_before_send")
+            if unsent:
+                check(run_id, record.get("provider_send_observed") is False and not known
+                      and "provider_sent_at" not in record, "Known-unsent request reports provider transport or usage")
+            if record.get("provider_send_observed") is True:
+                counts["provider_calls_started"] += 1
+                check(run_id, isinstance(record.get("provider_sent_at"), str), "Observed provider send lacks a handoff timestamp")
+            if record.get("provider_http_status") == 429:
+                counts["provider_429_calls"] += 1
+                check(run_id, transport_state == "provider_throttled", "Provider 429 lacks a throttled receipt")
             check(run_id, known == (type(usage) is int and usage >= 0), "Request usage_known disagrees with provider token evidence")
             if known:
                 counts["known_tokens"] += usage
@@ -485,9 +548,11 @@ def audit(data_dir, secret=""):
                 pending_reserve += record.get("reserved_budget_tokens", 0)
                 counts["interrupted_requests"] += 1
             else:
-                completed_unknown += int(not known)
+                completed_unknown += int(not known and not unsent)
+                counts["unsent_calls"] += int(unsent)
                 charged += record.get("budget_charge_tokens", 0)
-                check(run_id, record.get("budget_charge_tokens") == (usage if known else record.get("reserved_budget_tokens")), "Request budget charge is inconsistent")
+                expected_charge = 0 if unsent else (usage if known else record.get("reserved_budget_tokens"))
+                check(run_id, record.get("budget_charge_tokens") == expected_charge, "Request budget charge is inconsistent")
             counts["format_retries"] += int(record.get("format_retry") is True)
             counts["protocol_failed_responses"] += int(record.get("status") == "protocol_failed")
             counts["transport_failed_requests"] += int(record.get("status") == "transport_failed")
@@ -509,12 +574,18 @@ def audit(data_dir, secret=""):
                             "contract_retries": counts["format_retries"], "unknown_usage_calls": expected_unknown,
                             "in_flight": expected_inflight, "reserved_tokens": expected_reserved,
                             "budget_tokens": expected_charged,
+                            **{key: counts[key] for key in ("provider_calls_started", "provider_429_calls", "unsent_calls")},
                             "metrics_complete": expected_unknown == 0 and expected_inflight == 0}
         for key, value in expected_metrics.items():
             default = True if key == "metrics_complete" else 0
             check(run_id, metrics.get(key, default) == value, "Persisted model metric mismatch: " + key)
         starts = [e for e in events if e.get("type") == "model_request"]
         check(run_id, sorted(e.get("data", {}).get("sequence", -1) for e in starts) == list(range(1, len(records) + 1)), "Model request events do not cover every attempted request")
+        for event_type, field in (("model_send_started", "provider_sent_at"), ("model_send_finished", "provider_finished_at")):
+            expected = [(r.get("sequence"), r[field]) for r in records if field in r]
+            actual = [(e["data"].get("sequence"), e["data"].get(field)) for e in events if e.get("type") == event_type]
+            check(run_id, sorted(actual, key=repr) == sorted(expected, key=repr),
+                  "Provider transport timestamps differ from request evidence: " + event_type)
 
         decisions = run.get("controller_decisions", [])
         decision_events = [e.get("data") for e in events if e.get("type") == "controller_decision"]
@@ -623,6 +694,10 @@ def audit(data_dir, secret=""):
                 _project_configuration(run, records, events, lambda condition, label: check(run_id, condition, label))
             except (ValueError, KeyError, TypeError, AttributeError):
                 issue(run_id, "Project configuration or request context evidence is malformed or incomplete")
+        rolling = run.get("execution_policy") == ROLLING_POLICY
+        snapshot_id = run.get("candidate_snapshot_sha256")
+        if snapshot_id is not None:
+            check(run_id, rolling and project is not None, "Candidate snapshot pointer lacks a rolling project run")
         try:
             if not unprepared_intake:
                 expected_run_bundle = digest(json.dumps(run["bundle"], ensure_ascii=False, sort_keys=True))
@@ -648,16 +723,28 @@ def audit(data_dir, secret=""):
                 for filename, expected in manifest["runner_sha256"].items():
                     runner = _contained(base, "runner/" + filename)
                     check(run_id, digest(runner.read_text(encoding="utf-8")) == expected, "Frozen runner hash mismatch: " + filename)
-                candidate = {}
-                for path in sorted(_contained(base, "candidate").rglob("*")):
-                    safe = _contained(base, path.relative_to(base))
-                    if safe.is_file():
-                        check(run_id, safe.stat().st_nlink == 1, "Candidate file is a hard link")
-                        candidate[safe.relative_to(base / "candidate").as_posix()] = safe.read_text(encoding="utf-8")
-                hashes.update(candidate_sha256=digest(canonical(candidate)), acceptance_sha256=digest(suite),
-                              sandbox_bundle_sha256=manifest["bundle_sha256"], runner_sha256=manifest["runner_sha256"])
-                if run.get("status") == "succeeded":
-                    check(run_id, run.get("verified_hash") == hashes["candidate_sha256"], "Successful run candidate differs from independently verified hash")
+                if snapshot_id is not None:
+                    try:
+                        candidate = _read_candidate_snapshot(base, snapshot_id)
+                        hashes["candidate_snapshot_sha256"] = snapshot_id
+                    except (ValueError, OSError):
+                        candidate = None
+                        issue(run_id, "Committed candidate snapshot is missing, unsafe or mismatched")
+                else:
+                    candidate = {}
+                    for path in sorted(_contained(base, "candidate").rglob("*")):
+                        safe = _contained(base, path.relative_to(base))
+                        if safe.is_file():
+                            check(run_id, safe.stat().st_nlink == 1, "Candidate file is a hard link")
+                            candidate[safe.relative_to(base / "candidate").as_posix()] = safe.read_text(encoding="utf-8")
+                hashes.update(acceptance_sha256=digest(suite), sandbox_bundle_sha256=manifest["bundle_sha256"],
+                              runner_sha256=manifest["runner_sha256"])
+                if candidate is not None:
+                    hashes["candidate_sha256"] = digest(canonical(candidate))
+                    if run.get("status") == "succeeded":
+                        check(run_id, run.get("verified_hash") == hashes["candidate_sha256"], "Successful run candidate differs from independently verified hash")
+            elif snapshot_id is not None:
+                issue(run_id, "Candidate snapshot pointer has no frozen sandbox manifest")
             elif unprepared_intake and run.get("status") != "succeeded":
                 issue(run_id, "Intake ended before any candidate was prepared; request evidence retained", "warning")
             elif records or decisions or run.get("status") == "succeeded":
@@ -721,7 +808,10 @@ def audit(data_dir, secret=""):
                     check(run_id, verification.get("test_count") == expected_tests and not verification.get("discovery_mismatch"),
                           "Project passed verification omitted frozen regression or new tests")
                 if classification == "imported_baseline":
-                    check(run_id, verification.get("candidate_hash") == digest(canonical(bundle.get("files", {}))),
+                    baseline = bundle.get("files", {})
+                    if rolling:
+                        baseline = _normalize_source_text(baseline)
+                    check(run_id, verification.get("candidate_hash") == digest(canonical(baseline)),
                           "Imported baseline verification used edited source")
             if manifest:
                 check(run_id, verification.get("acceptance_sha256") == manifest["acceptance_sha256"], "Verification used a different acceptance suite")
@@ -786,8 +876,9 @@ def audit(data_dir, secret=""):
                 project_evidence = _project_actions(run, records, events, base, counts,
                     lambda condition, label: check(run_id, condition, label),
                     lambda label: issue(run_id, label, "warning"))
-                if manifest and run.get("status") == "succeeded":
+                if manifest and (rolling or run.get("status") == "succeeded"):
                     check(run_id, project_evidence["replayed_candidate_sha256"] == hashes.get("candidate_sha256"),
+                          "Current project candidate differs from replayed source edits" if rolling else
                           "Project candidate on disk differs from replayed source edits")
             except (ValueError, OSError, KeyError, TypeError, AttributeError):
                 issue(run_id, "Project edit/tool evidence is missing, malformed, or outside the run directory")

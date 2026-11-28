@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .autonomous import AutonomousEngine
+from .autonomous import AutonomousEngine, DecisionRejected
 from .autonomous_admission import AdmissionUnavailable
 from .runtime import MODEL_KEY_REQUIRED, Runtime
 from .autonomous_sandbox import _sources
@@ -25,6 +25,12 @@ class AutonomousRequestInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     requirement: str = Field(min_length=1, max_length=8000)
     budget: dict = Field(default_factory=dict)
+
+
+class TaskNoteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message_id: str = Field(min_length=8, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    text: str = Field(min_length=1, max_length=1200)
 
 
 def mount_autonomous(app, root, data_dir):
@@ -84,6 +90,27 @@ def mount_autonomous(app, root, data_dir):
     async def get_run(run_id: str):
         require_run(run_id)
         return engine.export(run_id)
+
+    @router.post("/runs/{run_id}/cancel")
+    async def cancel_run(run_id: str):
+        require_run(run_id)
+        try:
+            run = engine.cancel_run(run_id)
+        except DecisionRejected as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {"id": run_id, "status": run["status"], "cancel_requested_at": run["cancel_requested_at"]}
+
+    @router.post("/runs/{run_id}/tasks/{task_id}/notes")
+    async def note_task(run_id: str, task_id: str, body: TaskNoteInput):
+        require_run(run_id)
+        try:
+            return engine.note_task(run_id, task_id, body.message_id, body.text)
+        except KeyError:
+            raise HTTPException(404, "分派任务不存在") from None
+        except DecisionRejected as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @router.get("/runs/{run_id}/candidate")
     async def candidate(run_id: str):

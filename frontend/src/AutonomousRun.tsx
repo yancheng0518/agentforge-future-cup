@@ -8,12 +8,20 @@ const formatTime = (value?: string) => value ? new Date(value).toLocaleTimeStrin
 const pretty = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value, null, 2)
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 
-export function AutonomousThread({ run, elapsed, onPanel, onNewTask, onRevise, onProject }: {
+export const awaitsCancellation = (run: Run) => typeof run.cancel_requested_at === 'string' &&
+  !(run.events ?? []).some(event => event.type === 'terminal')
+
+export function AutonomousThread({ run, elapsed, onPanel, onNewTask, onRevise, onProject, onStop, stopPending }: {
   run: Run; elapsed: number; onPanel: (panel: DynamicPanel) => void; onNewTask: () => void; onRevise: () => void; onProject?: () => void;
+  onStop: () => void; stopPending: boolean;
 }) {
   const value = dynamicData(run), tasks = value.task_graph ?? [], decisions = value.controller_decisions ?? [], verifications = recordedVerifications(run)
   const running = ['queued', 'running'].includes(run.status), verified = currentVerification(run), result = dynamicResult(run)
   const latest = decisions.at(-1), metrics = value.model_metrics
+  const providerSends = record(metrics).provider_calls_started
+  const unsentCalls = record(metrics).unsent_calls
+  const stopRequested = typeof run.cancel_requested_at === 'string'
+  const stopping = awaitsCancellation(run)
   const questions = Array.isArray(value.intake?.questions) ? value.intake.questions : []
   const assumptions = Array.isArray(value.intake?.assumptions) ? value.intake.assumptions.filter(item => typeof item === 'string') : []
   const aiAcceptance = generatedAcceptance(run)
@@ -37,7 +45,8 @@ export function AutonomousThread({ run, elapsed, onPanel, onNewTask, onRevise, o
     <article className="user-message"><span className="sr-only">你的需求</span><p>{requestPreview}</p>{requestPreview !== run.requirement && <details><summary>展开完整需求</summary><pre>{run.requirement}</pre></details>}</article>
     <article className="assistant-message">
       <div className="assistant-heading"><span className="assistant-mark" aria-hidden="true">A</span><strong>AgentForge</strong><span>主 Agent 与按需创建的子 Agent</span></div>
-      <div className={`execution-summary ${running ? 'active' : ''}`} role="status" aria-live="polite"><span className={`task-dot ${displayStatus(run)}`} /><span>{dynamicProgress(run)}</span><small>{elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`}</small></div>
+      <div className={`execution-summary ${running || stopping ? 'active' : ''}`} role="status" aria-live="polite"><span className={`task-dot ${displayStatus(run)}`} /><span>{stopping ? '正在停止任务并结算已有请求' : stopRequested ? '任务已停止，记录已保留' : dynamicProgress(run)}</span><small>{elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`}</small></div>
+      {running && !stopRequested && <button type="button" className="secondary-button" disabled={stopPending} onClick={onStop}>{stopPending ? '正在提交停止请求' : '停止任务'}</button>}
       {projectRun && <details className="model-plan"><summary>项目基线与本次协作配置</summary><p>基于项目版本 {String(projectRevision.number ?? '未记录')}，保留已有实现与回归验收。{published ? ` ${published}。` : '项目版本保存结果以实际记录为准。'}{typeof publication.reason === 'string' && publication.reason}</p><h3>冻结的协作配置</h3>{profiles.length ? <ul>{profiles.map(profile => <li key={`${profile.id}-${profile.version}`}>{String(profile.name ?? profile.id)} · v{String(profile.version)}{profile.enabled === false ? ' · 已停用' : ''}</li>)}</ul> : <p>本次没有绑定额外协作配置。</p>}<h3>冻结的项目资料</h3>{knowledge.length ? <ul>{knowledge.map(document => <li key={`${document.id}-${document.version}`}>{String(document.title ?? document.id)} · v{String(document.version)}</li>)}</ul> : <p>本次没有绑定项目资料。</p>}<p className="muted">上述版本在创建任务时固定；后续编辑不改变这份运行记录。实际资料检索和配置使用以过程事件为准。</p><details><summary>完整版本、配置与资料依据</summary><pre>{pretty({ base_revision_id: value.base_revision_id, configuration_sha256: value.configuration_sha256, profiles: value.profile_snapshot, knowledge: value.knowledge_snapshot, publication: value.publication })}</pre></details></details>}
       {!networkFailure && ['failed', 'blocked'].includes(run.status) && run.summary && <p className="latest-progress warning-text"><strong>停止原因：</strong>{run.summary}</p>}
       {problems.length > 0 && <section className="task-result warning" aria-label="验收复核提醒"><h2>{running ? '检查发现问题，执行仍在继续' : hasProject ? '验收检查仍有问题' : '验收提案尚未通过检查'}</h2>{running && <p>{dynamicProgress(run)}</p>}{problems.map(review => <div key={review.key}><strong>{review.label}</strong><p>{review.summary || '这次检查发现尚未解决的问题。'}</p>{review.issues.length > 0 && <ul>{review.issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul>}</div>)}<p className="result-note">原始运行状态和测试回执保留；通过生成的测试不代表需求已经正确实现。</p><button className="text-button" onClick={() => onPanel('validation')}>查看检查依据</button></section>}
@@ -53,8 +62,8 @@ export function AutonomousThread({ run, elapsed, onPanel, onNewTask, onRevise, o
       </li>)}</ol></section>}
       {verifications.length > 0 && <section className="verification-rounds" aria-label="实际测试进度"><div className="section-line"><h3>{webRun ? 'Docker HTTP 测试' : 'Docker 测试'}</h3><button className="text-button" onClick={() => onPanel('validation')}>查看详情</button></div>{verifications.map(verification => <div className="verification-round" key={verificationIdentity(verification)}><span className={`task-dot ${verification.status === 'passed' ? 'succeeded' : verification.status}`} /><span>第 {verification.index} 次验收<small>{verificationLabel(verification, !!value.intake)}</small></span><strong className={verification.status === 'passed' ? 'success-text' : 'warning-text'}>{verification.status === 'passed' ? `通过 · ${verification.test_count} 项` : verification.status === 'failed' ? `未通过 · ${verification.failures ?? verification.attestation?.failures ?? '?'} 失败 / ${verification.errors ?? verification.attestation?.errors ?? '?'} 错误` : verificationStatusLabel(verification.status)}</strong></div>)}</section>}
       {decisions.length > 0 && <details className="execution-steps controller-decisions"><summary><span>主 Agent 的计划与调整</span><span>{decisions.length} 次决定</span></summary><ol>{decisions.map(decision => <li key={decision.index}><span className="step-indicator">{decision.index}</span><span>{actionNames[decision.action] ?? decision.action}{rejected.has(decision.index) && <small className="warning-text">该决定未执行，原因保留在完整记录中</small>}<small>{decision.summary}</small>{decision.tasks?.length ? <small>提出任务：{decision.tasks.map(task => task.title).join('、')}</small> : null}{decision.task_ids?.length ? <small>提出撤销：{decision.task_ids.join('、')}</small> : null}</span><time>{formatTime(decision.timestamp)}</time></li>)}</ol></details>}
-      {!running && <section className={`task-result ${result.tone}`}>
-        <h2>{result.title}</h2>
+      {!running && !stopping && <section className={`task-result ${result.tone}`}>
+        <h2>{stopRequested ? '任务已停止' : result.title}</h2>
         {networkFailure ? <>
           <p>{projectRun ? '请确认模型服务可用，再返回项目补充需求并发起新的运行。' : '请确认模型服务可用，再补充需求并新建任务。'}</p>
           <details className="model-plan">
@@ -69,9 +78,9 @@ export function AutonomousThread({ run, elapsed, onPanel, onNewTask, onRevise, o
         <p className="result-note">{hasProject ? <>候选保存在独立副本中。{aiAcceptance ? '验收标准由 AI 生成，' : '本次采用运行开始时冻结的验收，'}测试通过仍需要结合需求检查结果。</> : '项目和可验证候选尚未建立；已有模型请求和检查记录已经保留。'}</p>
       </section>}
       <button className="details-link" onClick={() => onPanel('activity')}>查看完整执行记录 <span>{run.events?.length ?? 0}</span></button>
-      <div className="run-footnote"><span>{metrics?.model_calls ?? 0} 次真实模型请求</span><span>{(metrics?.tokens ?? 0).toLocaleString()} tokens{metrics?.metrics_complete === false ? '（已知用量）' : ''}</span>{!!metrics?.contract_retries && <span>格式重试 {metrics.contract_retries} 次</span>}{!!metrics?.unknown_usage_calls && <span>{metrics.unknown_usage_calls} 次请求用量未知</span>}</div>
+      <div className="run-footnote"><span>{typeof providerSends === 'number' ? `已记录 ${providerSends} 次模型发送` : `${metrics?.model_calls ?? 0} 次真实模型请求`}</span><span>{(metrics?.tokens ?? 0).toLocaleString()} tokens{metrics?.metrics_complete === false ? '（已知用量）' : ''}</span>{typeof unsentCalls === 'number' && unsentCalls > 0 && <span>{unsentCalls} 次请求未发送</span>}{!!metrics?.contract_retries && <span>格式重试 {metrics.contract_retries} 次</span>}{!!metrics?.unknown_usage_calls && <span>{metrics.unknown_usage_calls} 次请求用量未知</span>}</div>
     </article>
-    <div className="next-task"><div><strong>{running ? '任务会继续在后台运行' : projectRun ? '继续改进这个项目' : '开始下一项需求'}</strong><p>{projectRun ? (webRun ? '返回项目查看当前版本、启动浏览器预览或提出下一项需求。' : '返回项目查看当前版本、运行程序或提出下一项需求。') : '每次新建一个独立 Python 项目，当前记录会保留。'}</p></div><button className="secondary-button" onClick={projectRun && onProject ? onProject : onNewTask}>{projectRun ? '返回项目' : '新任务'}</button></div>
+    <div className="next-task"><div><strong>{stopping ? '任务正在停止' : running ? '任务会继续在后台运行' : projectRun ? '继续改进这个项目' : '开始下一项需求'}</strong><p>{projectRun ? (webRun ? '返回项目查看当前版本、启动浏览器预览或提出下一项需求。' : '返回项目查看当前版本、运行程序或提出下一项需求。') : '每次新建一个独立 Python 项目，当前记录会保留。'}</p></div><button className="secondary-button" onClick={projectRun && onProject ? onProject : onNewTask}>{projectRun ? '返回项目' : '新任务'}</button></div>
   </div>
 }
 

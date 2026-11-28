@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
+from datetime import datetime, timezone
 import difflib
 import hashlib
 import json
@@ -19,6 +21,7 @@ from .task_catalog import snapshot_task, public_task, digest
 
 _request_lock = threading.Lock()
 _last_request_started = 0.0
+model_request_boundary = ContextVar("model_request_boundary", default=None)
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_MODEL = "deepseek-flash"
 DEEPSEEK_KEY_ENV = "DEEPSEEK_API_KEY"
@@ -27,6 +30,125 @@ MODEL_KEY_REQUIRED = f"请在服务端配置 DeepSeek 官方 API Key（{DEEPSEEK
 
 class RuntimeErrorSafe(RuntimeError):
     """A message that is safe to expose in run logs."""
+
+
+class ModelRequestNotSent(RuntimeErrorSafe):
+    """The transport did not claim this request before cancellation."""
+
+
+class ModelSendDeadlineReached(ModelRequestNotSent):
+    """The request's local wall-time budget expired before handoff."""
+
+
+class ProviderHTTPError(RuntimeErrorSafe):
+    def __init__(self, status, message):
+        self.status = status
+        super().__init__(message)
+
+
+class ModelRequestBoundary:
+    """One request's cancellation and transport claim shared by two threads."""
+
+    def __init__(self, deadline=None):
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._deadline = deadline
+        self.managed = False
+        self.adapter_entered = False
+        self.native = False
+        self.started = None
+        self.finished = None
+
+    @property
+    def cancelled(self):
+        return self._stop.is_set()
+
+    def cancel(self):
+        with self._lock:
+            self._stop.set()
+
+    def check(self):
+        if self.cancelled:
+            raise ModelRequestNotSent("Model request cancelled before sending")
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise ModelSendDeadlineReached("Run wall-time budget exhausted before model transport")
+
+    def enter_adapter(self, native=False):
+        with self._lock:
+            self.check()
+            self.adapter_entered = True
+            self.native = self.native or native
+
+    def begin_send(self):
+        with self._lock:
+            self.check()
+            if self.started is not None:
+                raise RuntimeErrorSafe("A model request may only be handed off once")
+            started = time.monotonic()
+            self.started = (datetime.now(timezone.utc).isoformat(), started)
+            return started
+
+    def finish_send(self):
+        with self._lock:
+            self.finished = (datetime.now(timezone.utc).isoformat(), time.monotonic())
+
+    def wait(self, delay):
+        if self._deadline is not None:
+            delay = min(delay, self._deadline - time.monotonic())
+        self._stop.wait(max(0, delay))
+        self.check()
+
+    def timing(self):
+        """Expose actual native handoff separately from an opaque adapter call."""
+        with self._lock:
+            if self.started is None:
+                unsent = self.native or (self.managed and not self.adapter_entered)
+                return {"provider_send_observed": False if unsent else None}
+            stamped, tick = self.started
+            timing = {"provider_send_observed": True, "provider_sent_at": stamped}
+            if self.finished is not None:
+                ended_at, ended = self.finished
+                timing.update(provider_finished_at=ended_at, provider_duration_ms=round((ended - tick) * 1000))
+            return timing
+
+
+async def post_model_in_thread(post, payload):
+    """Keep existing _post overrides while fencing pending thread work."""
+    boundary = model_request_boundary.get() or ModelRequestBoundary()
+    boundary.managed = True
+
+    def send():
+        boundary.enter_adapter(native=getattr(post, "__func__", None) is Runtime._post)
+        return post(payload)
+
+    token = model_request_boundary.set(boundary)
+    try:
+        return await asyncio.to_thread(send)
+    except asyncio.CancelledError:
+        boundary.cancel()
+        raise
+    finally:
+        model_request_boundary.reset(token)
+
+
+def _claim_model_send(interval, boundary):
+    global _last_request_started
+    if not interval:
+        if boundary is not None:
+            boundary.begin_send()
+        return
+    while True:
+        with _request_lock:
+            if boundary is not None:
+                boundary.check()
+            delay = _last_request_started + interval - time.monotonic()
+            if delay <= 0:
+                _last_request_started = boundary.begin_send() if boundary is not None else time.monotonic()
+                return
+        if boundary is not None:
+            boundary.wait(delay)
+        else:
+            time.sleep(delay)
 
 
 def _user_env(name: str) -> str:
@@ -266,7 +388,9 @@ class Runtime:
         return {"matches": ranked, "method": "local_keyword"}
 
     def _post(self, payload):
-        global _last_request_started
+        boundary = model_request_boundary.get()
+        if boundary is not None:
+            boundary.enter_adapter(native=True)
         key = self.settings["api_key"]
         if not key:
             raise RuntimeErrorSafe(MODEL_KEY_REQUIRED)
@@ -278,35 +402,33 @@ class Runtime:
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
                 return None
+        opener = urllib.request.build_opener(NoRedirect())
+        # Use one process-wide start interval. The lock is released while
+        # waiting or receiving, and a cancelled wait cannot claim its slot.
+        _claim_model_send(self.settings.get("min_request_interval", 0.0), boundary)
         try:
-            # One process-wide start limiter also covers parallel review/test
-            # calls. Waiting here does not block the FastAPI event loop.
-            interval = self.settings.get("min_request_interval", 0.0)
-            if interval:
-                with _request_lock:
-                    delay = _last_request_started + interval - time.monotonic()
-                    if delay > 0:
-                        time.sleep(delay)
-                    _last_request_started = time.monotonic()
-            with urllib.request.build_opener(NoRedirect()).open(request, timeout=self.settings["timeout"]) as response:
+            with opener.open(request, timeout=self.settings["timeout"]) as response:
                 raw = response.read(524289)
                 if len(raw) > 524288:
                     raise RuntimeErrorSafe("Model response exceeds size limit")
                 return json.loads(raw)
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
-                raise RuntimeErrorSafe(f"模型 HTTP 401；DeepSeek 官方 API Key 认证失败，请检查 {DEEPSEEK_KEY_ENV}。") from None
+                raise ProviderHTTPError(exc.code, f"模型 HTTP 401；DeepSeek 官方 API Key 认证失败，请检查 {DEEPSEEK_KEY_ENV}。") from None
             if exc.code == 402:
-                raise RuntimeErrorSafe("模型 HTTP 402；DeepSeek 账户余额不足。") from None
+                raise ProviderHTTPError(exc.code, "模型 HTTP 402；DeepSeek 账户余额不足。") from None
             if exc.code >= 500:
-                raise RuntimeErrorSafe(f"模型 HTTP {exc.code}；DeepSeek 模型服务暂不可用，请稍后重试。") from None
+                raise ProviderHTTPError(exc.code, f"模型 HTTP {exc.code}；DeepSeek 模型服务暂不可用，请稍后重试。") from None
             if exc.code == 429:
-                raise RuntimeErrorSafe("模型 HTTP 429；DeepSeek API 请求达到限速，请降低请求频率或稍后重试。") from None
-            raise RuntimeErrorSafe(f"模型 HTTP {exc.code}；请检查 DeepSeek 官方账户权限和请求参数。") from None
+                raise ProviderHTTPError(exc.code, "模型 HTTP 429；DeepSeek API 请求达到限速，请降低请求频率或稍后重试。") from None
+            raise ProviderHTTPError(exc.code, f"模型 HTTP {exc.code}；请检查 DeepSeek 官方账户权限和请求参数。") from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise RuntimeErrorSafe("模型网络请求失败或超时；可稍后恢复。") from None
         except json.JSONDecodeError:
             raise RuntimeErrorSafe("模型接口没有返回有效 JSON。") from None
+        finally:
+            if boundary is not None:
+                boundary.finish_send()
 
     async def invoke(self, agent, task, context):
         metrics = {"model_calls": 0, "tokens": 0, "tool_calls": [], "metrics_complete": True,
@@ -402,7 +524,7 @@ class Runtime:
             # Count attempts immediately, but do not report unknown usage as a
             # complete zero after HTTP errors, timeouts or malformed responses.
             metrics["metrics_complete"] = False
-            response = await asyncio.to_thread(self._post, payload)
+            response = await post_model_in_thread(self._post, payload)
             usage = response.get("usage") if isinstance(response, dict) else None
             reported_tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
             if type(reported_tokens) is int and reported_tokens >= 0:

@@ -147,6 +147,39 @@ def test_unknown_transport_failure_and_format_retry_stay_separate(tmp_path):
     assert counts["natural_candidate_failures"] == counts["seeded_candidate_failures"] == 0
 
 
+def test_audit_recomputes_known_unsent_and_observed_provider_receipts(tmp_path):
+    data = tmp_path / "input"
+    run, base = complete_fixture(data)
+    defaults = {"run_id": run["id"], "role": "worker", "format_retry": False,
+                "usage_known": False, "reserved_budget_tokens": 100}
+    write_json(base / "model_requests/0003.json", {**defaults, "sequence": 3, "status": "cancelled",
+               "transport_state": "cancelled_before_send", "provider_send_observed": False,
+               "budget_charge_tokens": 0})
+    start, end = "2026-11-28T07:00:00+00:00", "2026-11-28T07:00:01+00:00"
+    write_json(base / "model_requests/0004.json", {**defaults, "sequence": 4, "status": "transport_failed",
+               "transport_state": "provider_throttled", "provider_send_observed": True,
+               "provider_http_status": 429, "provider_sent_at": start, "provider_finished_at": end,
+               "budget_charge_tokens": 100})
+    run["model_metrics"].update(model_calls=4, budget_tokens=140, unknown_usage_calls=1, metrics_complete=False,
+                                unsent_calls=1, provider_calls_started=1, provider_429_calls=1)
+    observed = [{"type": "model_request", "data": {"sequence": sequence}} for sequence in (3, 4)]
+    observed.extend([{"type": "model_send_started", "data": {"sequence": 4, "provider_sent_at": start}},
+                     {"type": "model_send_finished", "data": {"sequence": 4, "provider_finished_at": end}}])
+    with sqlite3.connect(data / "agentforge.sqlite3") as db:
+        db.execute("UPDATE runs SET body=?", (json.dumps(run),))
+        db.executemany("INSERT INTO events VALUES(?,?)", ((run["id"], json.dumps(event)) for event in observed))
+    result = AUDIT.audit(data)
+    assert result["passed"], result["issues"]
+    counts = result["aggregate"]
+    assert counts["model_calls"] == 4 and counts["known_tokens"] == 40
+    assert counts["unknown_usage_calls"] == counts["provider_calls_started"] == counts["provider_429_calls"] == counts["unsent_calls"] == 1
+    with sqlite3.connect(data / "agentforge.sqlite3") as db:
+        db.execute("DELETE FROM events WHERE body LIKE ?", ('%model_send_started%',))
+    tampered = AUDIT.audit(data)
+    assert not tampered["passed"]
+    assert any("Provider transport timestamps differ" in issue["check"] for issue in tampered["issues"])
+
+
 def test_leaky_evidence_is_flagged_and_audit_report_redacts_secret(tmp_path):
     data = tmp_path / "input"
     run = base_run()

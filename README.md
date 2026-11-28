@@ -8,6 +8,12 @@
 
 未来杯赛题一的本地原型，React + FastAPI + SQLite。评审请先阅读 [submission/README-评审版.md](submission/README-评审版.md)。
 
+## 动态分工重构试用
+
+在启动后端的 PowerShell 中设置 `$env:AGENTFORGE_EXECUTION_POLICY='rolling'`，再按原启动流程打开工作台。「项目 → 继续开发」的新建普通 Python 项目运行会冻结 `rolling-v1`。未设置时使用原波式策略。运行任务页提供「停止任务」，返回后还可查看实际结算和候选证据。
+
+试验可另设 `$env:AGENTFORGE_ROLLING_RANKING='elapsed'`，按同模型、同类工作已完成的耗时排序。任何待派任务缺少可用历史样本时，该次派工采用确定的声明优先级顺序。关开关只影响新运行。参见 [重构方案](docs/finals-dynamic-work-refactor-proposal-20261128.md)。
+
 ## 历史实现与实验记录
 
 下列带日期的模型结果来自各自原批次。赛方网关的工单和评测正用 DeepSeek 官方线路重新采样，新结果以对应批次的证据为准。

@@ -4,7 +4,7 @@ import { api, ApiError, post } from './api'
 import type { Event, Health, Run, Step, TaskDefinition } from './types'
 import { Management } from './Management'
 import { getRunSummary, getTestEvidence, runTitle, runUserMessage } from './conversation'
-import { AutonomousDetails, AutonomousThread } from './AutonomousRun'
+import { AutonomousDetails, AutonomousThread, awaitsCancellation } from './AutonomousRun'
 import { CollaborationGraph } from './CollaborationGraphView'
 import { ProjectWorkspace } from './ProjectWorkspace'
 import { awaitsProjectPublication } from './projects'
@@ -15,7 +15,9 @@ type View = 'tasks' | 'projects' | 'agents' | 'knowledge'
 type Panel = 'changes' | 'validation' | 'activity' | 'project' | 'graph' | null
 type RunReadError = { id: string; kind: 'missing' | 'temporary'; message: string }
 const stateNames: Record<string, string> = { queued: '等待开始', running: '进行中', succeeded: '已完成', failed: '执行失败', blocked: '执行受阻', needs_human: '需要处理', pending: '待执行', skipped: '已跳过', cancelled: '已撤销' }
-const eventNames: Record<string, string> = { schedule: '分工', tool: '工具', agent: 'Agent 输出', validation: '验证', feedback: '修正反馈', status: '状态', error: '错误', snapshot: '快照', controller_decision: '主 Agent 决策', plan_revision: '计划调整', dispatch: '子 Agent 分工', task_result: '子 Agent 结果', verification: 'Docker 验收', verification_started: '准备验收', verification_interrupted: '验收中断', model_request: '模型请求', model_response: '模型响应', format_error: '格式重试', intake_started: '整理需求', intake_completed: '需求与验收已冻结', terminal: '执行结束', created: '建立任务', decision_rejected: '决定未执行', integrity_failure: '完整性检查失败', contract_review: '验收契约检查', contract_review_started: '检查验收契约', quality_review: '交付质量检查', quality_review_started: '检查交付质量', posthoc_review: '事后复核', main_edit: '主 Agent 直接修改', tool_started: '请求项目工具', tool_result: '项目工具结果', tool_interrupted: '项目工具中断', budget_reserve_blocked: '保留收尾预算', budget_finalizing: '收尾验证', budget_finalization_stopped: '收尾未完成', budget_finalized: '收尾检查完成' }
+const eventNames: Record<string, string> = { schedule: '分工', tool: '工具', agent: 'Agent 输出', validation: '验证', feedback: '修正反馈', status: '状态', error: '错误', snapshot: '快照', controller_decision: '主 Agent 决策', plan_revision: '计划调整', dispatch: '子 Agent 分工', task_result: '子 Agent 结果', verification: 'Docker 验收', verification_started: '准备验收', verification_interrupted: '验收中断', model_request: '模型请求登记', model_response: '模型请求结算', format_error: '格式重试', intake_started: '整理需求', intake_completed: '需求与验收已冻结', terminal: '执行结束', created: '建立任务', decision_rejected: '决定未执行', integrity_failure: '完整性检查失败', contract_review: '验收契约检查', contract_review_started: '检查验收契约', quality_review: '交付质量检查', quality_review_started: '检查交付质量', posthoc_review: '事后复核', main_edit: '主 Agent 直接修改', tool_started: '请求项目工具', tool_result: '项目工具结果', tool_interrupted: '项目工具中断', budget_reserve_blocked: '保留收尾预算', budget_finalizing: '收尾验证', budget_finalization_stopped: '收尾未完成', budget_finalized: '收尾检查完成',
+  cancel_requested: '停止请求', model_request_queued: '模型请求排队', model_send_started: '模型发送开始', model_send_finished: '模型发送结束',
+}
 const examples = [
   { icon: 'file', text: '编写一个 CSV 销售报表工具，按地区汇总金额，并处理空行、无效金额和带引号的字段。' },
   { icon: 'sort', text: '实现区间合并工具：合并重叠或相邻的整数区间，查询某个点是否在区间内，返回窗口中的空隙。' },
@@ -79,6 +81,7 @@ export default function App() {
   const [candidateError, setCandidateError] = useState('')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [stoppingRunIds, setStoppingRunIds] = useState<string[]>([])
   const [error, setError] = useState('')
   const [runReadError, setRunReadError] = useState<RunReadError | null>(null)
   const [notice, setNotice] = useState('')
@@ -101,6 +104,7 @@ export default function App() {
   const panelOpener = useRef<HTMLElement | null>(null)
   const panelOpenerLabel = useRef('')
   const submitGuard = useRef(false)
+  const stopGuard = useRef(new Set<string>())
   const selection = useRef(selectedRun)
   const navigationVersion = useRef(0)
 
@@ -196,7 +200,7 @@ export default function App() {
         setRunReadError(null)
         setRun(next)
         setRuns(previous => [next, ...previous.filter(item => item.id !== next.id)].sort((a, b) => b.created_at.localeCompare(a.created_at)))
-        if (['queued', 'running'].includes(next.status) || awaitsProjectPublication(next)) timer = setTimeout(poll, 1000)
+        if (['queued', 'running'].includes(next.status) || awaitsProjectPublication(next) || awaitsCancellation(next)) timer = setTimeout(poll, 1000)
       } catch (e) {
         if (cancelled || selection.current !== selectedRun) return
         const message = e instanceof Error ? e.message : String(e)
@@ -213,7 +217,7 @@ export default function App() {
     void poll()
     return () => { cancelled = true; clearTimeout(timer) }
   }, [selectedRun, missingRun, pollVersion, setPanel])
-  const running = !!run && ['queued', 'running'].includes(run.status)
+  const running = !!run && (['queued', 'running'].includes(run.status) || awaitsCancellation(run))
   const hasActiveRuns = runs.some(item => ['queued', 'running'].includes(item.status))
   useEffect(() => {
     if (!hasActiveRuns) return
@@ -310,6 +314,30 @@ export default function App() {
       if (selection.current === id) { setNotice('恢复请求已提交，正在读取最新执行状态。'); setPollVersion(value => value + 1) }
     } catch (e) { if (alive.current && selection.current === id) setError(e instanceof Error ? e.message : String(e)) }
     finally { if (alive.current) setBusy(false) }
+  }
+  async function stopRun() {
+    if (!run || !isAutonomous(run) || !['queued', 'running'].includes(run.status) || run.cancel_requested_at) return
+    const id = run.id
+    if (stopGuard.current.has(id)) return
+    stopGuard.current.add(id)
+    setStoppingRunIds(ids => [...ids, id]); setError(''); setNotice('')
+    try {
+      const cancellation = await post<{ status: string; cancel_requested_at: string }>(`${runEndpoint(id)}/cancel`)
+      if (alive.current && selection.current === id) {
+        setRun(previous => previous?.id === id ? { ...previous, status: cancellation.status,
+          cancel_requested_at: cancellation.cancel_requested_at } : previous)
+        setNotice('停止请求已受理。请查看任务状态和执行记录。')
+        setPollVersion(value => value + 1)
+      }
+    } catch (e) {
+      if (alive.current && selection.current === id) {
+        setError(e instanceof Error ? e.message : String(e))
+        setPollVersion(value => value + 1)
+      }
+    } finally {
+      stopGuard.current.delete(id)
+      if (alive.current) setStoppingRunIds(ids => ids.filter(runId => runId !== id))
+    }
   }
   async function applyRun() {
     if (!run || !canApply || busy) return
@@ -425,7 +453,7 @@ export default function App() {
               <button className="primary-button" onClick={openHistorySearch}>选择历史任务</button>
               <button className="secondary-button" onClick={newTask}>开始新任务</button>
             </div>
-          </section> : !run ? <div className="thread-skeleton skeleton" aria-label="正在读取任务"><i /><i /><i /><p>正在读取任务记录…</p></div> : autonomousRun ? <AutonomousThread run={run} elapsed={elapsed} onPanel={setPanel} onNewTask={newTask} onRevise={reviseRequirement} onProject={typeof run.project_id === 'string' ? () => { setProjectDraft(''); openProject(run.project_id as string) } : undefined} /> : <div className="conversation-thread">
+          </section> : !run ? <div className="thread-skeleton skeleton" aria-label="正在读取任务"><i /><i /><i /><p>正在读取任务记录…</p></div> : autonomousRun ? <AutonomousThread run={run} elapsed={elapsed} onPanel={setPanel} onNewTask={newTask} onRevise={reviseRequirement} onStop={() => void stopRun()} stopPending={stoppingRunIds.includes(run.id)} onProject={typeof run.project_id === 'string' ? () => { setProjectDraft(''); openProject(run.project_id as string) } : undefined} /> : <div className="conversation-thread">
             <div className="thread-topline"><span>{timestamp(run.created_at)}</span><span className={`run-mode ${run.mode}`}>{run.mode === 'mock' ? '模拟演示 · 固定输出' : '真实模型'}{run.fault_injection === true ? ' · 预设缺陷' : ''}</span></div>
             <article className="user-message"><span className="sr-only">你的需求</span><p>{userPreview}</p>{userPreview !== userMessage && <details><summary>查看完整需求</summary><pre>{userMessage}</pre></details>}</article>
             <article className="assistant-message"><div className="assistant-heading"><span className="assistant-mark"><Icon name="forge" size={21} /></span><strong>AgentForge</strong><span>{run.mode === 'mock' ? '模拟执行记录' : '协作执行记录'}</span></div>

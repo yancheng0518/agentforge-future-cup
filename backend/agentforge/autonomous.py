@@ -10,6 +10,7 @@ from copy import deepcopy
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from uuid import uuid4
@@ -18,8 +19,10 @@ from .autonomous_admission import AdmissionUnavailable, AutonomousAdmission
 from .autonomous_model import (AutonomousModel, ModelBudgetExceeded, ModelProtocolError, ModelTransportError,
                                validate_intake, validate_web_intake, validate_review,
                                canonical_sha256, freeze_configuration, merge_acceptance, validate_project_tool,
-                               OPTIONAL_TASK_FIELDS, validate_task_schedule)
-from .autonomous_scheduler import AutonomousScheduler, STRATEGY_VERSION
+                               OPTIONAL_TASK_FIELDS, validate_task_schedule, validate_work)
+from .autonomous_scheduler import AutonomousScheduler, STRATEGY_VERSION, freeze_worker_estimates
+from .collaboration_contract import (CONTRACT_FIELDS, ROLLING_POLICY, artifact_inputs, bind_reads,
+                                     input_scope, validate_task_contract)
 from .autonomous_sandbox import (AutonomousSandbox, SandboxApplyEvidenceError, SandboxIntegrityError,
                                  VerificationCancelled, _sources, _path)
 from .completion_gate import (ROLES, VerificationEvidenceError, completion_gate, digest, environment_of,
@@ -59,6 +62,17 @@ class DecisionRejected(ValueError):
     """Recoverable controller decision, recorded separately from format retries."""
 
 
+def _accepts_work(run):
+    return run is not None and run["status"] == "running" and not run.get("cancel_requested_at")
+
+
+def _set_ready_times(graph):
+    committed = {task["id"] for task in graph if task["status"] == "succeeded"}
+    for task in graph:
+        if task["status"] == "pending" and set(task["depends_on"]) <= committed and "ready_at" not in task:
+            task["ready_at"] = now()
+
+
 def safe_path(path):
     try:
         return _path(path)
@@ -72,7 +86,7 @@ class AutonomousEngine:
     def __init__(self, store, runtime, model=None, sandbox=None):
         self.store, self.runtime = store, runtime
         self.model = model or AutonomousModel(runtime, store)
-        self.sandbox = sandbox or AutonomousSandbox(runtime)
+        self.sandbox = sandbox or AutonomousSandbox(runtime, store=store)
         self.tasks = {}
         self.running = set()
         self.deadlines = {}
@@ -165,12 +179,19 @@ class AutonomousEngine:
         configuration_sha256 = canonical_sha256({"profiles": profile_snapshot, "knowledge": knowledge_snapshot})
         maintenance = (self.maintainer_suites.freeze(frozen) if self.maintainer_suites is not None
                        else {"required": False})
+        policy = getattr(self.runtime, "settings", {}).get("execution_policy",
+                                                            os.getenv("AGENTFORGE_EXECUTION_POLICY"))
+        rolling = {"execution_policy": ROLLING_POLICY} if policy == "rolling" and not frozen.get("web") else {}
+        if rolling and os.getenv("AGENTFORGE_ROLLING_RANKING") == "elapsed":
+            settings = self.runtime.settings
+            rolling["rolling_worker_estimates_ms"] = freeze_worker_estimates(
+                self.store.runs(), settings.get("model"), settings.get("base_url"))
         run = self.create_run_from_requirement(requirement, budget, run_id=run_id, project_fields=dict(
             project_context=frozen, project_id=frozen["project_id"], base_revision_id=frozen["id"],
             profile_snapshot=profile_snapshot, knowledge_snapshot=knowledge_snapshot,
             configuration_sha256=configuration_sha256, verification_policy=maintenance,
             candidate_origin="imported_baseline",
-            summary="已冻结项目版本与配置，准备按现有源码实施需求"))
+            summary="已冻结项目版本与配置，准备按现有源码实施需求", **rolling))
         self.store.event(run["id"], "project_revision_frozen", "已冻结项目基线、Agent配置和知识资料",
                          data={"project_id": frozen["project_id"], "revision_id": frozen["id"], "number": frozen["number"],
                                "source_sha256": frozen["source_sha256"], "configuration_sha256": configuration_sha256,
@@ -252,13 +273,72 @@ class AutonomousEngine:
         await asyncio.shield(self._close_task)
 
     async def _drain(self):
-        active = [task for task in self.tasks.values() if not task.done()]
-        for task in active:
+        active = [(run_id, task) for run_id, task in self.tasks.items() if not task.done()]
+        for run_id, task in active:
+            self._fence_model(run_id)
             task.cancel()
-        await asyncio.gather(*active, return_exceptions=True)
+        await asyncio.gather(*(task for _, task in active), return_exceptions=True)
         # The done callbacks are registered before the gather callbacks.
         await asyncio.gather(*tuple(self.finalizers.values()), return_exceptions=True)
         await self.reconcile_validation_containers("shutdown")
+
+    def _fence_model(self, run_id):
+        fence = getattr(self.model, "cancel_pending", None)
+        if callable(fence):
+            fence(run_id)
+
+    def cancel_run(self, run_id):
+        run = self.store.run(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        if run.get("cancel_requested_at"):
+            return run
+        task = self.tasks.get(run_id)
+        if run["status"] not in ACTIVE_RUN_STATES or task is None or task.done():
+            raise DecisionRejected("运行已经结束或当前进程没有执行租约。")
+        self._fence_model(run_id)
+        try:
+            timestamp = now()
+            event = dict(type="cancel_requested", message="用户请求停止，已封住待发模型请求",
+                         data={"requested_at": timestamp})
+            self.store.commit_run_transition(run_id, lambda current: (
+                {"status": "blocked", "summary": "用户已请求停止；正在保留并结算已有证据。",
+                 "cancel_requested_at": timestamp}, [], [event])
+                if current["status"] in ACTIVE_RUN_STATES else None)
+        finally:
+            task.cancel()
+        return self.store.run(run_id)
+
+    def note_task(self, run_id, task_id, message_id, text):
+        """Store a clarification without changing ownership, permissions or sending a request."""
+        text = text.strip()
+        if not text:
+            raise ValueError("任务说明不能为空。")
+        record = {"task_id": task_id, "message_id": message_id, "text": text, "accepted_at": now()}
+        outcome = record
+
+        def transition(current):
+            nonlocal outcome
+            notes = current.get("task_notes", [])
+            old = next((note for note in notes if note["message_id"] == message_id), None)
+            if old:
+                if old["task_id"] != task_id or old["text"] != text:
+                    raise DecisionRejected("此说明标识已用于不同的内容或任务。")
+                outcome = old
+                return {}, [], []
+            if current.get("execution_policy") != ROLLING_POLICY or not _accepts_work(current):
+                raise DecisionRejected("只有正在运行的补位任务可接收说明。")
+            if not any(task["id"] == task_id for task in current["task_graph"]):
+                raise KeyError(task_id)
+            if len(notes) >= 32:
+                raise DecisionRejected("该运行的任务说明已达到上限。")
+            event = dict(type="task_note_added", node_id=task_id, message="已保存追加说明",
+                         data={"message_id": message_id})
+            return {"task_notes": [*notes, record]}, [], [event]
+
+        if not self.store.commit_run_transition(run_id, transition):
+            raise KeyError(run_id)
+        return {key: outcome[key] for key in ("task_id", "message_id", "accepted_at")}
 
     async def reconcile_validation_containers(self, phase):
         reconcile = getattr(self.sandbox, "reconcile_validation_containers", None)
@@ -422,6 +502,8 @@ class AutonomousEngine:
                                      if run.get("project_context") is not None and callable(self.project_tool_callback) else []},
                     **({"repair": self._repair_context(run["repair"])}
                        if run.get("repair", {}).get("status") in ("pending", "editing") else {}),
+                    **({"plan_revision": run.get("plan_revision", 0), "task_notes": run.get("task_notes", [])}
+                       if run.get("execution_policy") == ROLLING_POLICY else {}),
                     candidate_hash=await self.sandbox.fingerprint(run_id))
 
     async def _prepare_requirement(self, run_id):
@@ -559,10 +641,13 @@ class AutonomousEngine:
             raise DecisionRejected("dispatch requires nonempty tasks")
         if len(graph) + len(additions) > run["budget"]["max_tasks"]:
             raise DecisionRejected("Total task budget exceeded")
+        rolling = run.get("execution_policy") == ROLLING_POLICY
+        optional = OPTIONAL_TASK_FIELDS | CONTRACT_FIELDS if rolling else OPTIONAL_TASK_FIELDS
+        replaced = self._replace_pending(run, decision, graph) if rolling else []
         known = {t["id"] for t in graph}
         for task in additions:
             required = {"id", "title", "instructions", "depends_on", "write_paths"}
-            if not isinstance(task, dict) or not required <= set(task) or set(task) - required - OPTIONAL_TASK_FIELDS:
+            if not isinstance(task, dict) or not required <= set(task) or set(task) - required - optional:
                 raise DecisionRejected("Task fields must be id,title,instructions,depends_on,write_paths")
             try:
                 validate_task_schedule(task)
@@ -586,6 +671,11 @@ class AutonomousEngine:
                     raise DecisionRejected(f"{key} must contain unique strings")
             for path in task["write_paths"]:
                 safe_path(path)
+            if rolling:
+                try:
+                    validate_task_contract(task)
+                except ValueError as exc:
+                    raise DecisionRejected(str(exc)) from None
             self._check_repair_scope(run, task["write_paths"])
             known.add(identity)
             graph.append({"priority": 0, "required_capabilities": [], **deepcopy(task),
@@ -612,9 +702,242 @@ class AutonomousEngine:
 
         for identity in by_id:
             visit(identity)
+        if rolling:
+            try:
+                for identity in new_ids:
+                    task = by_id[identity]
+                    task["effective_reads"] = bind_reads(task, by_id)
+                    if task.get("followup_of"):
+                        previous = by_id.get(task["followup_of"])
+                        if (not previous or previous["status"] not in {"succeeded", "failed"} or not previous.get("ticket")
+                                or previous.get("failure_category") in {"provider_transport", "integrity_failure"}):
+                            raise ValueError("Follow-up requires a settled, safely repeatable prior task")
+                        task["assignment_attempt"] = previous["ticket"]["attempt"] + 1
+                    task["contract_sha256"] = canonical_sha256({key: value for key, value in task.items()
+                                                                if key not in {"agent_id", "status"}})
+            except ValueError as exc:
+                raise DecisionRejected(str(exc)) from None
+            revision = run.get("plan_revision", 0) + 1
+            previous_objectives = {item for task in replaced for item in task.get("objective_ids", [])}
+            remaining_objectives = {item for task in graph if task["status"] in {"pending", "running", "succeeded"}
+                                    for item in task.get("objective_ids", [])}
+            if not previous_objectives <= remaining_objectives:
+                raise DecisionRejected("Replacement leaves a prior objective without an active task or verified result")
+            _set_ready_times(graph)
+            event = dict(type="plan_revision", message="主 Agent 增加实际执行任务",
+                         data={"added": additions, "summary": decision["summary"], "plan_revision": revision,
+                               "replaced_task_ids": [task["id"] for task in replaced]})
+            if not self.store.commit_run_transition(run["id"], lambda current: (
+                    {"task_graph": graph, "plan_revision": revision}, replaced, [event])
+                    if _accepts_work(current) and current.get("plan_revision", 0) == revision - 1
+                    and current.get("candidate_snapshot_sha256") == run.get("candidate_snapshot_sha256") else None):
+                raise DecisionRejected("The active plan changed before dispatch")
+            return
         self._save(run["id"], task_graph=graph)
         self.store.event(run["id"], "plan_revision", "主 Agent 增加实际执行任务",
                          data={"added": additions, "summary": decision["summary"]})
+
+    @staticmethod
+    def _replace_pending(run, decision, graph):
+        if "replace_pending_ids" not in decision:
+            return []
+        identities = decision["replace_pending_ids"]
+        if (not isinstance(identities, list) or not identities or len(identities) > 24
+                or any(not isinstance(identity, str) for identity in identities)
+                or len(identities) != len(set(identities))):
+            raise DecisionRejected("Replacement requires distinct pending task IDs")
+        revision = decision.get("expected_plan_revision")
+        if type(revision) is not int or revision != run.get("plan_revision"):
+            raise DecisionRejected("Observed plan revision is stale")
+        deleted = set(identities)
+        previous = [task for task in graph if task["id"] in deleted and task["status"] == "pending"]
+        if len(previous) != len(identities):
+            raise DecisionRejected("Replacement may only change pending tasks")
+        if any(task["status"] == "pending" and task["id"] not in deleted and deleted.intersection(task["depends_on"])
+               for task in graph):
+            raise DecisionRejected("Include pending dependents in the replacement")
+        for task in previous:
+            task.update(status="cancelled", reason="plan_replacement", finished_at=now())
+        return previous
+
+    async def _rolling(self, run_id):
+        """Settle completed workers, then fill the slots that their commits unlock."""
+        active = {}
+        budget_stop = None
+        try:
+            while True:
+                run = self.store.run(run_id)
+                if not _accepts_work(run):
+                    raise asyncio.CancelledError()
+                reason = budget_stop or finishing_reason(run, self._seconds_left(run_id))
+                retry = await self._start_ready_rolling(run, active) if not reason else False
+                if retry:
+                    continue  # Invalid artifact inputs can leave capacity for another ready task.
+                if not active:
+                    if reason:
+                        raise FinishingBudgetReached(str(reason))
+                    return
+                done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+                for future in list(active):
+                    if future not in done:
+                        continue
+                    task, reservation = active.pop(future)
+                    try:
+                        try:
+                            result = future.result()
+                        except Exception as exc:
+                            result = exc
+                        await self._settle_rolling(run_id, task, result)
+                        if isinstance(result, FinishingBudgetReached):
+                            budget_stop = result
+                    finally:
+                        self.scheduler.release([reservation])
+        finally:
+            for future in active:
+                future.cancel()
+            try:
+                if active:
+                    await asyncio.gather(*active, return_exceptions=True)
+            finally:
+                self.scheduler.release_run(run_id)
+
+    async def _start_ready_rolling(self, run, active):
+        run_id = run["id"]
+        number = run.get("rolling_dispatches", 0) + 1
+        graph = deepcopy(run["task_graph"])
+        schedulable = [{**task, "status": "repair_scope"}
+                       if task["status"] == "pending" and not self._repair_paths_allowed(run, task["write_paths"])
+                       else task for task in graph]
+        tokens = getattr(self.model, "profile_reserved_tokens", None)
+        selected, decisions = self.scheduler.reserve_ready(run, schedulable, number, tokens() if callable(tokens) else None)
+        data = {"schema_version": 1, "run_id": run_id, "wave": number,
+                "strategy_version": ROLLING_POLICY, "decisions": decisions}
+        if not selected:
+            if not active and decisions:
+                self.store.event(run_id, "schedule_decision", "未找到可派发的任务", data=data)
+            return False
+        planned = []
+        rejected = []
+        try:
+            current_context = await self._context(run_id)
+            by_id = {task["id"]: task for task in graph}
+            for task, reservation in selected:
+                manifest, project = input_scope(current_context["project"], task["effective_reads"])
+                try:
+                    inputs = artifact_inputs(task, by_id, manifest)
+                except ValueError as exc:
+                    task.update(status="failed", reason="artifact_mismatch", error=str(exc), finished_at=now())
+                    self.scheduler.release([reservation])
+                    rejected.append(task)
+                    next(row for row in decisions if row["task_id"] == task["id"]).update(
+                        outcome="deferred", reason="artifact_mismatch")
+                    continue
+                ticket = dict(assignment_id=uuid4().hex, run_id=run_id, task_id=task["id"],
+                              attempt=task.get("assignment_attempt", 1), generation=reservation.generation,
+                              plan_revision=run["plan_revision"], contract_sha256=task["contract_sha256"],
+                              input_manifest_sha256=canonical_sha256(manifest), input_files=manifest, artifact_inputs=inputs,
+                              candidate_sha256=current_context["candidate_hash"],
+                              resolved_profile_sha256=task.get("profile_sha256"))
+                task.update(status="running", ticket=ticket, wave=number, scheduled_at=now(),
+                            strategy_version=ROLLING_POLICY)
+                # Worker prompts see the scoped project, never other workers' full context or histories.
+                keys = ("requirement", "original_requirement", "project_revision", "budget", "repair", "candidate_hash")
+                context = {key: current_context[key] for key in keys if key in current_context}
+                context.update(project=project, project_actions={"edit": False, "tools": []}, task_inputs=manifest)
+                planned.append((task, reservation, context))
+            events = [dict(type="task_blocked", node_id=task["id"], message="任务输入产物未通过核对", data=task)
+                      for task in rejected]
+            if planned:
+                data["tasks"] = [{"id": task["id"], "agent_id": task["agent_id"],
+                                  "write_paths": task["write_paths"], "assignment_id": task["ticket"]["assignment_id"]}
+                                 for task, _, _ in planned]
+                events.append(dict(type="dispatch", message="向就绪任务分配子 Agent", data=data))
+            work = [task for task, _, _ in planned]
+            def transition(current):
+                if (not _accepts_work(current) or current.get("plan_revision") != run["plan_revision"]
+                        or current.get("candidate_snapshot_sha256") != run.get("candidate_snapshot_sha256")):
+                    return None
+                for task, _, context in planned:
+                    targets = {task["id"], task.get("followup_of")}
+                    notes = [note for note in current.get("task_notes", []) if note["task_id"] in targets]
+                    task["ticket"]["note_ids"] = [note["message_id"] for note in notes]
+                    context["task_notes"] = notes
+                return {"task_graph": graph, "rolling_dispatches": number}, work + rejected, events
+
+            applied = self.store.commit_run_transition(run_id, transition)
+            if not applied:
+                raise asyncio.CancelledError()
+            for task, reservation, context in planned:
+                future = asyncio.create_task(self._scheduled_work(run, task, context))
+                active[future] = (task, reservation)
+            return bool(rejected)
+        except BaseException:
+            # Active reservations are released by the rolling loop after their workers settle.
+            active_reservations = {reservation for _, reservation in active.values()}
+            self.scheduler.release([reservation for _, reservation in selected if reservation not in active_reservations])
+            raise
+
+    async def _settle_rolling(self, run_id, task, result):
+        run = self.store.run(run_id)
+        ticket = task["ticket"]
+        task["finished_at"] = now()
+        patch = None
+        if not _accepts_work(run) or ticket["generation"] != self.scheduler.generation:
+            raise asyncio.CancelledError()
+        try:
+            if isinstance(result, BaseException):
+                raise result
+            result = validate_work(result)
+            self._check_repair_scope(run, result["files"])
+            sources = await self.sandbox.read(run_id)
+            manifest, _ = input_scope(sources, task["effective_reads"])
+            if canonical_sha256(manifest) != ticket["input_manifest_sha256"]:
+                raise DecisionRejected("Stale task input; candidate was not modified")
+            artifact_inputs(task, {node["id"]: node for node in run["task_graph"]}, manifest)
+            patch = await self.sandbox.stage_candidate(run_id, result["files"], task["write_paths"])
+            if patch["before_sha256"] != canonical_sha256(sources):
+                raise SandboxIntegrityError("Rolling candidate changed while staging the patch")
+            outputs = task.get("produces", [])
+            output_manifest, _ = input_scope(sources, [item["path"] for item in outputs])
+            output_manifest.update({entry["path"].casefold(): entry for entry in patch["changed_files"]})
+            proposed_paths = {path.casefold() for path in result["files"]}
+            artifacts = {}
+            for item in outputs:
+                path = item["path"].casefold()
+                actual = output_manifest.get(path)
+                if not actual or path not in proposed_paths:
+                    raise DecisionRejected("Worker did not provide a declared output artifact")
+                artifacts[item["id"]] = {**actual, "contract_version": item.get("contract_version", "1")}
+            task.update(status="succeeded", artifacts=artifacts, result={"summary": result["summary"],
+                        "changed_paths": sorted(result["files"]), "patch": patch})
+        except (SandboxIntegrityError, OSError):
+            raise
+        except Exception as exc:
+            message = str(exc) if isinstance(exc, (RuntimeErrorSafe, ValueError)) else type(exc).__name__
+            task.update(status="failed", error=message, failure_category=self._failure_category(exc))
+        event = dict(type="task_result", message="子 Agent 结果已结算", node_id=task["id"], data=task)
+
+        def transition(current):
+            if not _accepts_work(current) or current.get("candidate_snapshot_sha256") != run.get("candidate_snapshot_sha256"):
+                return None
+            graph = current["task_graph"]
+            persisted = next((item for item in graph if item["id"] == task["id"]), None)
+            if persisted is None or persisted.get("ticket") != ticket or persisted["status"] != "running":
+                return None
+            graph = [task if item["id"] == task["id"] else item for item in graph]
+            _set_ready_times(graph)
+            result_summary = {"id": task["id"], "status": task["status"],
+                              "result": task.get("result"), "error": task.get("error")}
+            fields = {"task_graph": graph, "feedback": {"kind": "execution_results", "results": [result_summary]}}
+            if task["status"] == "succeeded" and patch is not None and patch["changed_files"]:
+                fields.update(candidate_snapshot_sha256=patch["candidate_sha256"], candidate_origin="natural_candidate",
+                              verified_hash=None, verified_runtime_sha256=None)
+            return fields, [task], [event]
+
+        if not self.store.commit_run_transition(run_id, transition):
+            if not _accepts_work(self.store.run(run_id)):
+                raise asyncio.CancelledError()
+            raise SandboxIntegrityError("Rolling task receipt or candidate changed before commit")
 
     async def _wave(self, run_id):
         run = self.store.run(run_id)
@@ -676,10 +999,13 @@ class AutonomousEngine:
 
     async def _scheduled_work(self, run, task, context):
         task["started_at"] = now()
+        started = time.monotonic()
         try:
             return await self.model.work(run, deepcopy(task), deepcopy(context))
         finally:
             task["worker_finished_at"] = now()
+            if task.get("strategy_version") == ROLLING_POLICY:
+                task["worker_elapsed_ms"] = round((time.monotonic() - started) * 1000)
 
     def _interrupt_wave(self, run_id, wave, chosen, phase, exc, result_write_fault):
         data = {"schema_version": 1, "run_id": run_id, "wave": wave, "strategy_version": STRATEGY_VERSION,
@@ -1090,21 +1416,32 @@ class AutonomousEngine:
             await self._project_tool(run, decision)
         elif action == "dispatch":
             self._dispatch(run, decision)
-            await self._wave(run_id)
+            await (self._rolling(run_id) if run.get("execution_policy") == ROLLING_POLICY else self._wave(run_id))
         elif action == "continue":
-            await self._wave(run_id)
+            await (self._rolling(run_id) if run.get("execution_policy") == ROLLING_POLICY else self._wave(run_id))
         elif action == "cancel":
             ids = decision.get("task_ids", [])
             graph = deepcopy(run["task_graph"])
             eligible = {t["id"] for t in graph if t["status"] == "pending"}
             if not ids or not set(ids) <= eligible:
                 raise DecisionRejected("Only existing pending tasks can be cancelled")
-            for task in graph:
-                if task["id"] in ids:
-                    task.update(status="cancelled", finished_at=now())
+            cancelled = [task for task in graph if task["id"] in ids]
+            for task in cancelled:
+                task.update(status="cancelled", finished_at=now())
+            fields = {"task_graph": graph, "feedback": {"kind": "cancelled", "task_ids": ids}}
+            event = dict(type="plan_revision", message="主 Agent 撤销待执行任务", data=decision)
+            if run.get("execution_policy") == ROLLING_POLICY:
+                previous = run.get("plan_revision", 0)
+                fields["plan_revision"] = previous + 1
+                event["data"] = {**decision, "plan_revision": previous + 1}
+                if not self.store.commit_run_transition(run_id, lambda current: (fields, cancelled, [event])
+                        if _accepts_work(current) and current.get("plan_revision", 0) == previous else None):
+                    raise DecisionRejected("The active plan changed before cancellation")
+            else:
+                for task in cancelled:
                     self.store.step(run_id, task)
-            self._save(run_id, task_graph=graph, feedback={"kind": "cancelled", "task_ids": ids})
-            self.store.event(run_id, "plan_revision", "主 Agent 撤销待执行任务", data=decision)
+                self._save(run_id, **fields)
+                self.store.event(run_id, **event)
         elif action == "verify":
             await self._verify(run_id)
         elif action == "finish":
@@ -1120,6 +1457,12 @@ class AutonomousEngine:
 
     async def _finish(self, run, summary):
         run_id = run["id"]
+        if run.get("execution_policy") == ROLLING_POLICY:
+            required = {target for task in run["task_graph"] for target in task.get("objective_ids", [])}
+            committed = {target for task in run["task_graph"] if task["status"] == "succeeded"
+                         for target in task.get("objective_ids", [])}
+            if required - committed:
+                raise DecisionRejected("Delegated objectives lack committed results")
         policy = run.get("verification_policy", {"required": False})
         gate, candidate = await self.assess_completion(run_id, stage="before_review")
         if gate["status"] == "needs_review":
@@ -1160,6 +1503,23 @@ class AutonomousEngine:
             raise DecisionRejected(str(exc)) from None
         before = await self.sandbox.fingerprint(run["id"])
         changed = sorted(path for path in files if files[path] != original.get(path))
+        if run.get("execution_policy") == ROLLING_POLICY:
+            patch = await self.sandbox.stage_candidate(run["id"], files, list(files))
+            if patch["before_sha256"] != before:
+                raise SandboxIntegrityError("Main-Agent candidate changed while staging the patch")
+            changed = [entry["path"] for entry in patch["changed_files"]]
+            feedback = {"kind": "main_edit", "summary": decision["summary"], "changed_paths": changed,
+                        "before_sha256": before, "after_sha256": patch["candidate_sha256"], "patch": patch}
+            fields = {"feedback": feedback}
+            if changed:
+                fields.update(candidate_snapshot_sha256=patch["candidate_sha256"], candidate_origin="natural_candidate",
+                              verified_hash=None, verified_runtime_sha256=None)
+            event = dict(type="main_edit", message="主 Agent 已直接修改候选源码", data=feedback)
+            if not self.store.commit_run_transition(run["id"], lambda current: (fields, [], [event])
+                    if _accepts_work(current) and current.get("candidate_snapshot_sha256") == run.get("candidate_snapshot_sha256")
+                    else None):
+                raise SandboxIntegrityError("Main-Agent candidate changed before commit")
+            return
         if changed:
             # Invalidate before mutation so a cancelled/failed apply cannot retain
             # evidence for the bytes that existed before the attempted edit.
@@ -1345,6 +1705,9 @@ class AutonomousEngine:
     async def _execute_running(self, run, started):
         run_id = run["id"]
         self.deadlines[run_id] = started + run["budget"]["wall_seconds"]
+        set_deadline = getattr(self.model, "set_send_deadline", None)
+        if callable(set_deadline):
+            set_deadline(run_id, self.deadlines[run_id])
         try:
             fields = {"status": "running", "summary": "主 Agent 正在编排"}
             if run.get("admission") is not None:
@@ -1409,6 +1772,7 @@ class AutonomousEngine:
             # A deadline and an application cancellation may overlap. Let the
             # worker unwind exactly once and preserve its tool cleanup awaits.
             if not work.done():
+                self._fence_model(run_id)
                 work.cancel()
                 settled = asyncio.gather(work, return_exceptions=True)
                 try:
@@ -1494,6 +1858,9 @@ class AutonomousEngine:
             self.deadlines.pop(run_id, None)
             if sealed or lease is None:
                 self.finalizers.pop(run_id, None)
+                release_fence = getattr(self.model, "release_send_fence", None)
+                if callable(release_fence):
+                    release_fence(run_id)
             if lease and sealed:
                 self.admission.release(lease)
 

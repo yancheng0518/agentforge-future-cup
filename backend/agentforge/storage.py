@@ -122,14 +122,35 @@ class Store:
             steps = [json.loads(row[0]) for row in db.execute("SELECT body FROM steps WHERE run_id=?", (run_id,))]
             events = [json.loads(row[0]) for row in db.execute(
                 "SELECT body FROM events WHERE run_id=? ORDER BY id", (run_id,))]
-            fields, updated_steps, appended_events = plan(run, steps, events)
-            if fields:
-                run.update(fields, updated_at=now())
-                db.execute("UPDATE runs SET body=? WHERE id=?", (encode(run), run_id))
-            for step in updated_steps:
-                db.execute("INSERT OR REPLACE INTO steps VALUES(?,?,?)", (run_id, step["id"], encode(step)))
-            for event in appended_events:
-                self._insert_event(db, run_id, **event)
+            self._apply_run_transition(db, run_id, run, plan(run, steps, events))
+
+    def commit_run_transition(self, run_id, plan):
+        """Commit run state, steps and events without reading the run's history.
+
+        The planner receives the row protected by the write transaction. It
+        returns None if its expected prior state is no longer current.
+        """
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT body FROM runs WHERE id=?", (run_id,)).fetchone()
+            if row is None:
+                return False
+            run = json.loads(row[0])
+            transition = plan(run)
+            if transition is None:
+                return False
+            self._apply_run_transition(db, run_id, run, transition)
+        return True
+
+    def _apply_run_transition(self, db, run_id, run, transition):
+        fields, updated_steps, appended_events = transition
+        if fields:
+            run.update(fields, updated_at=now())
+            db.execute("UPDATE runs SET body=? WHERE id=?", (encode(run), run_id))
+        for step in updated_steps:
+            db.execute("INSERT OR REPLACE INTO steps VALUES(?,?,?)", (run_id, step["id"], encode(step)))
+        for event in appended_events:
+            self._insert_event(db, run_id, **event)
 
     def snapshot(self, run_id, node_id, context):
         body = dict(timestamp=now(), node_id=node_id, context=context)

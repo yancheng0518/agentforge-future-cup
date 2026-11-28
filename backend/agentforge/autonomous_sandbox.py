@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 from tempfile import TemporaryDirectory
 import time
 import uuid
@@ -23,6 +24,8 @@ from .runtime import RuntimeErrorSafe
 MAX_FILES = 32
 MAX_FILE_BYTES = 65536
 MAX_PROJECT_BYTES = 262144
+# JSON may escape a byte of source as a six-byte Unicode escape.
+MAX_CANDIDATE_SNAPSHOT_BYTES = MAX_PROJECT_BYTES * 6 + MAX_FILES * 256
 RUNNER_FILES = ("runner.py", "bridge.py", "worker.py")
 WEB_RUNNER_FILES = ("runner.py", "web_bridge.py", "serve.py")
 WEB_SUFFIXES = {".html", ".css", ".js", ".json"}
@@ -106,6 +109,22 @@ def _sources(value, *, allow_empty=False):
     return dict(sorted(result.items()))
 
 
+def read_candidate_snapshot(path: Path, identity: str) -> dict[str, str]:
+    """Check an immutable candidate blob after the caller validates containment."""
+    if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{64}", identity):
+        raise ValueError("invalid candidate snapshot identity")
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("candidate snapshot is not a regular file")
+    with path.open("rb") as stream:
+        contents = stream.read(MAX_CANDIDATE_SNAPSHOT_BYTES + 1)
+    if len(contents) > MAX_CANDIDATE_SNAPSHOT_BYTES or hashlib.sha256(contents).hexdigest() != identity:
+        raise ValueError("candidate snapshot fingerprint mismatch")
+    sources = _sources(json.loads(contents.decode("utf-8")))
+    if contents != _json(sources).encode("utf-8"):
+        raise ValueError("non-canonical candidate snapshot")
+    return sources
+
+
 def validate_bundle(bundle):
     """Validate and detach a trusted input bundle; no Python is executed."""
     if not isinstance(bundle, dict) or set(bundle) != {"requirement", "files", "acceptance", "provenance"}:
@@ -129,8 +148,9 @@ def validate_bundle(bundle):
 class AutonomousSandbox:
     validate_bundle = staticmethod(validate_bundle)
 
-    def __init__(self, runtime):
+    def __init__(self, runtime, store=None):
         self.runtime = runtime
+        self.store = store
 
     def _ownership_filter(self):
         scope = _digest(os.path.normcase(str(self.runtime.data_dir.resolve())))
@@ -286,9 +306,28 @@ class AutonomousSandbox:
         await self._snapshot(run_id, "prepared")
         return manifest
 
-    async def read(self, run_id):
-        base = self._base(run_id)
-        self._manifest(run_id)
+    def _candidate_snapshot_id(self, run_id):
+        record = self.store.run(run_id) if self.store is not None else None
+        identity = (record or {}).get("candidate_snapshot_sha256")
+        if identity is not None and (not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{64}", identity)):
+            raise SandboxIntegrityError("数据库中的候选快照指纹无效。")
+        return identity
+
+    def _candidate_snapshot_path(self, base, identity):
+        path = base / "candidate_snapshots" / f"{identity}.json"
+        self._check(path, base)
+        return path
+
+    def _read_candidate_snapshot(self, base, identity):
+        try:
+            path = self._candidate_snapshot_path(base, identity)
+            return read_candidate_snapshot(path, identity)
+        except (OSError, ValueError, RuntimeErrorSafe) as exc:
+            raise SandboxIntegrityError("无法确认数据库所指候选快照；停止本次运行。") from exc
+
+    def _read_candidate(self, base, identity):
+        if identity is not None:
+            return self._read_candidate_snapshot(base, identity)
         candidate = base / "candidate"
         sources = {}
         for path in candidate.rglob("*"):
@@ -298,6 +337,11 @@ class AutonomousSandbox:
                     raise RuntimeErrorSafe("候选源文件超过 64 KiB 限制。")
                 sources[path.relative_to(candidate).as_posix()] = self._read_text(path, base)
         return _sources(sources)
+
+    async def read(self, run_id):
+        base = self._base(run_id)
+        self._manifest(run_id)
+        return self._read_candidate(base, self._candidate_snapshot_id(run_id))
 
     async def fingerprint(self, run_id):
         return _digest(_json(await self.read(run_id)))
@@ -338,13 +382,62 @@ class AutonomousSandbox:
         self._write(base / "evidence" / name, _json(record), base)
         return {"candidate_sha256": record["candidate_sha256"], "snapshot": "evidence/" + name}
 
-    async def apply(self, run_id, files, allowed_paths):
+    @staticmethod
+    def _validated_patch(files, allowed_paths):
         files = _sources(files, allow_empty=True)
         if not isinstance(allowed_paths, list) or len(allowed_paths) > MAX_FILES:
             raise RuntimeErrorSafe("子任务必须声明有界写入范围。")
         allowed = {_path(path) for path in allowed_paths}
         if not set(files).issubset(allowed):
             raise RuntimeErrorSafe("子 Agent 请求修改授权范围之外的文件。")
+        return files
+
+    async def stage_candidate(self, run_id, files, allowed_paths):
+        """Write the immutable candidate before the caller publishes its pointer."""
+        if self.store is None:
+            raise SandboxIntegrityError("候选快照需要绑定运行数据库。")
+        files = self._validated_patch(files, allowed_paths)
+        # Match the observed source in the former on-disk workspace, whose
+        # read_text calls normalized CRLF and CR. Published project runners
+        # also compare against that normalized representation.
+        files = {path: text.replace("\r\n", "\n").replace("\r", "\n") for path, text in files.items()}
+        before = await self.read(run_id)
+        after = _sources({**before, **files})
+        contents = _json(after).encode("utf-8")
+        identity = hashlib.sha256(contents).hexdigest()
+        base = self._base(run_id)
+        path = self._candidate_snapshot_path(base, identity)
+        if path.exists():
+            self._read_candidate_snapshot(base, identity)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+            try:
+                with temporary.open("xb") as stream:
+                    stream.write(contents)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                self._check(path, base)
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        if os.name != "nt":
+            # Sync the directory entry even when reusing a blob left by a
+            # process interrupted after the rename but before directory sync.
+            for directory in (path.parent, base):
+                descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+        return {"before_sha256": _digest(_json(before)), "candidate_sha256": identity,
+                "changed_files": _changed_file_digests(before, after, files),
+                "snapshot": f"candidate_snapshots/{identity}.json"}
+
+    async def apply(self, run_id, files, allowed_paths):
+        if self._candidate_snapshot_id(run_id) is not None:
+            raise SandboxIntegrityError("候选快照必须通过事务提交更新。")
+        files = self._validated_patch(files, allowed_paths)
         before = await self.read(run_id)
         _sources({**before, **files})
         base = self._base(run_id)
@@ -394,7 +487,7 @@ class AutonomousSandbox:
                      "files": _changed_file_digests(before, observed, files)}
             raise SandboxApplyEvidenceError(patch) from None
 
-    def _stage_verification(self, stage, base, manifest, sources, suite_directory, result):
+    def _stage_verification(self, stage, base, manifest, sources, suite_directory, result=None):
         """Mount only the bytes hashed for this execution, apart from the live workspace."""
         candidate, trusted, runner = (stage / name for name in ("candidate", "trusted", "runner"))
         for directory in (candidate, trusted, runner):
@@ -410,10 +503,13 @@ class AutonomousSandbox:
             suite = stream.read(MAX_FILE_BYTES + 1)
         if not suite or len(suite) > MAX_FILE_BYTES:
             raise RuntimeErrorSafe("冻结套件大小无效。")
+        suite_hash = hashlib.sha256(suite).hexdigest()
+        if suite_directory is None and suite_hash != manifest["acceptance_sha256"]:
+            raise RuntimeErrorSafe("验证准备时发现冻结验收改变。")
         (trusted / "test_acceptance.py").write_bytes(suite)
-        result.update(acceptance_sha256=hashlib.sha256(suite).hexdigest(),
-                      suite_sha256=hashlib.sha256(suite).hexdigest(),
-                      runner_sha256=_digest(_json(manifest["runner_sha256"])))
+        if result is not None:
+            result.update(acceptance_sha256=suite_hash, suite_sha256=suite_hash,
+                          runner_sha256=_digest(_json(manifest["runner_sha256"])))
         for name, expected in manifest["runner_sha256"].items():
             source = self._read_text(base / "runner" / name, base)
             if _digest(source) != expected:
@@ -427,6 +523,7 @@ class AutonomousSandbox:
                    nonce=None, command_timeout=40, save_private=None):
         started = time.monotonic()
         paired = verification_role is not None
+        stage_sources = None
         if paired:
             if (verification_role not in ("ai_frozen", "maintainer")
                     or (verification_role == "maintainer") != (suite_directory is not None)
@@ -440,7 +537,11 @@ class AutonomousSandbox:
             if save_private is not None or suite_directory is not None or nonce is not None or frozen_image is not None:
                 raise SandboxIntegrityError("独立验证角色缺失。")
             manifest = self._manifest(run_id)
-            snapshot = await self._snapshot(run_id, "validation-start")
+            identity = self._candidate_snapshot_id(run_id)
+            sources = self._read_candidate(self._base(run_id), identity)
+            if identity is not None:
+                stage_sources = sources
+            snapshot = await self._snapshot(run_id, "validation-start", sources=sources)
             health = await self.runtime.health()
             nonce = uuid.uuid4().hex
         result = {"status": "blocked", "exit_code": None, "isolated": False, "stdout": "", "stderr": "",
@@ -454,8 +555,8 @@ class AutonomousSandbox:
         try:
             if paired:
                 manifest = self._manifest(run_id)
-                sources = await self.read(run_id)
-                snapshot = await self._snapshot(run_id, "validation-start", sources=sources)
+                stage_sources = await self.read(run_id)
+                snapshot = await self._snapshot(run_id, "validation-start", sources=stage_sources)
                 health = await self.runtime.health()
             result.update(candidate_sha256=snapshot["candidate_sha256"], hash=snapshot["candidate_sha256"],
                           acceptance_sha256=manifest["acceptance_sha256"], runner_sha256=manifest["runner_sha256"],
@@ -470,9 +571,10 @@ class AutonomousSandbox:
                 raise RuntimeErrorSafe(health["sandbox"]["reason"])
             base = self._base(run_id)
             mounts = ((base / "candidate", "/candidate"), (base / "trusted", "/trusted"), (base / "runner", "/runner"))
-            if paired:
+            if stage_sources is not None:
                 stage = TemporaryDirectory(prefix="agentforge-validation-")
-                mounts = self._stage_verification(Path(stage.name), base, manifest, sources, suite_directory, result)
+                mounts = self._stage_verification(Path(stage.name), base, manifest, stage_sources, suite_directory,
+                                                  result if paired else None)
             image_id = await self._validation_image(manifest, frozen_image)
             result["image"] = image_id
             user = ["--user", "65534:65534"]

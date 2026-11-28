@@ -1,4 +1,5 @@
 """Synthetic project audit evidence. No models, candidates, or containers run."""
+from collections import Counter
 from copy import deepcopy
 import json
 import sqlite3
@@ -193,6 +194,142 @@ def assert_fails(data, message):
     result = AUDIT.audit(data)
     assert not result["passed"]
     assert any(message in issue["check"] for issue in result["issues"]), result["issues"]
+
+
+def write_candidate_snapshot(base, files, *, canonical=True):
+    contents = (AUDIT.canonical(files) if canonical else json.dumps(files, indent=2)).encode("utf-8")
+    identity = AUDIT.digest(contents)
+    path = base / "candidate_snapshots" / f"{identity}.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(contents)
+    return identity, path
+
+
+def rolling_project_fixture(data, *, tool=None):
+    run, base, events = project_fixture(data, tool=tool)
+    edit = next(event["data"] for event in events if event["type"] == "main_edit")
+    original_receipt = AUDIT._read_json(base / edit["patch"]["snapshot"])
+    files = original_receipt["files"]
+    identity, path = write_candidate_snapshot(base, files)
+    edit["patch"] = {"before_sha256": edit["before_sha256"], "candidate_sha256": identity,
+                     "changed_files": [{"path": "x.py", "sha256": AUDIT.digest(files["x.py"])}],
+                     "snapshot": path.relative_to(base).as_posix()}
+    for name, source in run["bundle"]["files"].items():
+        (base / "candidate" / name).write_bytes(source.encode("utf-8"))
+    run.update(execution_policy=AUDIT.ROLLING_POLICY, candidate_snapshot_sha256=identity)
+    save_fixture(data, run, events)
+    return run, base, events, edit, path
+
+
+def test_rolling_audit_replays_the_committed_snapshot_and_ignores_unpublished_blobs(tmp_path):
+    data = tmp_path / "input"
+    run, base, _, _, snapshot = rolling_project_fixture(data)
+    write_candidate_snapshot(base, {"x.py": "# Staged bytes from an interrupted edit\n"})
+    before = {p.relative_to(data): p.read_bytes() for p in data.rglob("*") if p.is_file()}
+
+    result = AUDIT.audit(data)
+
+    assert result["passed"], result["issues"]
+    report = result["runs"][0]
+    assert report["hashes"]["candidate_snapshot_sha256"] == snapshot.stem
+    assert report["hashes"]["candidate_sha256"] == run["verified_hash"] == snapshot.stem
+    assert report["project_evidence"]["replayed_candidate_sha256"] == snapshot.stem
+    assert before == {p.relative_to(data): p.read_bytes() for p in data.rglob("*") if p.is_file()}
+
+
+def test_rolling_candidate_stays_on_baseline_after_a_line_ending_only_edit(tmp_path):
+    data = tmp_path / "input"
+    run, base, events, edit, _ = rolling_project_fixture(data, tool="cancel")
+    baseline = run["bundle"]["files"]
+    identity, path = write_candidate_snapshot(base, baseline)
+    run.pop("candidate_snapshot_sha256")
+    decision = run["controller_decisions"][0]
+    decision["files"] = {name: text.replace("\n", "\r\n") for name, text in baseline.items()}
+    request_path = base / "model_requests" / "0003.json"
+    request = AUDIT._read_json(request_path)
+    request["output"]["files"] = decision["files"]
+    request["content"] = json.dumps(request["output"])
+    write_json(request_path, request)
+    edit.update(changed_paths=[], after_sha256=identity,
+                patch={"before_sha256": identity, "candidate_sha256": identity, "changed_files": [],
+                       "snapshot": path.relative_to(base).as_posix()})
+    for event in events:
+        if event["type"] in {"tool_started", "tool_interrupted"}:
+            event["data"]["candidate_sha256"] = identity
+    save_fixture(data, run, events)
+
+    result = AUDIT.audit(data)
+
+    assert result["passed"], result["issues"]
+    assert result["runs"][0]["hashes"]["candidate_sha256"] == identity
+    assert "candidate_snapshot_sha256" not in result["runs"][0]["hashes"]
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+def test_rolling_worker_snapshot_receipt_binds_to_committed_task_and_accepted_response(tmp_path, tamper):
+    before = {"x.py": "value = 1\n"}
+    after = {"x.py": "value = 2\n"}
+    identity, path = write_candidate_snapshot(tmp_path, after)
+    patch = {"before_sha256": AUDIT.digest(AUDIT.canonical(before)), "candidate_sha256": identity,
+             "changed_files": [{"path": "x.py", "sha256": AUDIT.digest(after["x.py"])}],
+             "snapshot": path.relative_to(tmp_path).as_posix()}
+    task = {"id": "task-1", "status": "succeeded", "result": {"patch": patch}}
+    run = {"execution_policy": AUDIT.ROLLING_POLICY, "status": "blocked", "project_context": {"files": before},
+           "candidate_snapshot_sha256": identity, "task_graph": [task]}
+    records = [{"role": "worker", "task_id": "task-1", "status": "accepted", "output": {"files": after}}]
+    event = {"type": "task_result", "node_id": "task-1", "data": deepcopy(task)}
+    if tamper:
+        event["data"]["result"]["summary"] = "A receipt differs from the committed task"
+    failures = []
+
+    result = AUDIT._project_actions(run, records, [event], tmp_path, Counter(),
+                                   lambda condition, label: failures.extend([label] if not condition else []),
+                                   pytest.fail)
+
+    assert result["replayed_candidate_sha256"] == identity
+    assert failures == (["Worker edit event differs from its committed task and accepted response"] if tamper else [])
+
+
+@pytest.mark.parametrize("tamper,message", [
+    ("missing", "Committed candidate snapshot is missing, unsafe or mismatched"),
+    ("raw_bytes", "Committed candidate snapshot is missing, unsafe or mismatched"),
+    ("noncanonical", "Committed candidate snapshot is missing, unsafe or mismatched"),
+    ("path", "Committed candidate snapshot is missing, unsafe or mismatched"),
+    ("stale", "Candidate snapshot pointer differs from the last committed project edit"),
+    ("removed_pointer", "Candidate snapshot pointer differs from the last committed project edit"),
+    ("different_proposal", "Main edit snapshot differs from accepted file proposal"),
+    ("receipt_path", "Main edit snapshot reference differs from candidate identity"),
+    ("receipt_file_hash", "Main edit snapshot changed files differ from replay"),
+])
+def test_rolling_audit_detects_snapshot_and_receipt_tampering_even_when_blocked(tmp_path, tamper, message):
+    data = tmp_path / "input"
+    run, base, events, edit, path = rolling_project_fixture(data, tool="cancel")
+    assert run["status"] == "blocked"
+    assert AUDIT.audit(data)["passed"]
+    if tamper == "missing":
+        path.unlink()
+    elif tamper == "raw_bytes":
+        path.write_bytes(path.read_bytes() + b"\n")
+    elif tamper == "noncanonical":
+        run["candidate_snapshot_sha256"], _ = write_candidate_snapshot(
+            base, AUDIT._read_json(path), canonical=False)
+    elif tamper == "path":
+        run["candidate_snapshot_sha256"] = "../candidate/x.py"
+    elif tamper == "stale":
+        run["candidate_snapshot_sha256"], _ = write_candidate_snapshot(base, run["bundle"]["files"])
+    elif tamper == "removed_pointer":
+        del run["candidate_snapshot_sha256"]
+    elif tamper == "different_proposal":
+        identity, other = write_candidate_snapshot(base, {"x.py": "# Different valid source\n"})
+        run["candidate_snapshot_sha256"] = identity
+        edit["patch"].update(candidate_sha256=identity, snapshot=other.relative_to(base).as_posix())
+    elif tamper == "receipt_path":
+        edit["patch"]["snapshot"] = "evidence/main-applied.json"
+    elif tamper == "receipt_file_hash":
+        edit["patch"]["changed_files"][0]["sha256"] = "0" * 64
+    save_fixture(data, run, events)
+
+    assert_fails(data, message)
 
 
 @pytest.mark.parametrize("baseline_passed,prior_rounds", [(False, 1), (True, 1), (False, 2), (True, 3)])
