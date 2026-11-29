@@ -27,7 +27,7 @@ async def main():
     descriptor = dependencies.resolve(args.dependency_id)
     web = validate_web_config({'schema': 'python-web-v1', 'entrypoint': 'app.py',
         **{key: descriptor[key] for key in ('dependency_id', 'image_id', 'lock_sha256', 'requirements')}})
-    files = {'app.py': (ROOT / 'examples/web_board/app.py').read_text(encoding='utf-8')}
+    files = {'app.py': (ROOT / 'benchmarks/web-projects/baseline_app.py').read_text(encoding='utf-8')}
     bundle = {'requirement': 'Maintainer Web baseline health regression; no model calls.', 'files': files,
         'acceptance': (ROOT / 'benchmarks/web-projects/acceptance_baseline.py.txt').read_text(encoding='utf-8'),
         'provenance': {'kind': 'natural', 'input_origin': 'maintainer_working_baseline', 'web': web}}

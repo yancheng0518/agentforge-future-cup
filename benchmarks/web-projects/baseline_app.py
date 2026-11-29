@@ -1,4 +1,4 @@
-"""项目监控台由维护者编写，供 AgentForge 在 Docker 隔离环境中导入和运行。"""
+"""Maintainer-written import baseline; run only in AgentForge Docker."""
 import os
 from flask import Flask, jsonify
 
@@ -12,7 +12,7 @@ def health():
 
 @app.get('/')
 def index():
-    return '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>项目监控台</title><h1>项目监控台</h1></html>'
+    return '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>工作项看板</title><h1>等待开发工作项看板</h1></html>'
 
 
 if __name__ == '__main__':
