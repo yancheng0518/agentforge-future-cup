@@ -9,6 +9,8 @@ from .runtime import RuntimeErrorSafe
 
 
 ROLLING_POLICY = "rolling-v1"
+INTELLIGENT_COLLABORATION = "intelligent_collaboration"
+SERIAL_FALLBACK = "serial_fallback"
 CONTRACT_FIELDS = {"read_paths", "objective_ids", "consumes", "produces", "acceptance_refs", "followup_of"}
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,60}")
 

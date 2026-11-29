@@ -2,7 +2,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import type { Run } from './types'
 import { buildReplay, projectFrame } from './collaborationGraph'
 import type { GraphEdge, GraphNode, ReplayFrame } from './collaborationGraph'
-import { completionGateLabel, gateReasonLabel, publicationLabel, verificationRoleLabel } from './autonomous'
+import { collaborationFallbackDetails, completionGateLabel, executionEventMessage, gateReasonLabel, publicationLabel, SERIAL_FALLBACK_DESCRIPTION, SERIAL_FALLBACK_LABEL, SERIAL_FALLBACK_STOPPED_DESCRIPTION, verificationRoleLabel } from './autonomous'
 import './collaborationGraph.css'
 
 type Props = { run: Run; expanded: boolean; onToggleExpanded: () => void }
@@ -36,23 +36,23 @@ function toolCategory(node: GraphNode): string | null {
 
 const scheduleReasons: Record<string, string> = {
   dependency_pending: '依赖尚未完成', dependency_unsuccessful: '依赖未成功', profile_mismatch: '没有合格的协作配置',
-  write_conflict: '与已选任务的写入范围冲突', budget_reserved: '已保留收尾预算', wave_limit: '本波并行槽已满',
+  write_conflict: '与已选任务的写入范围冲突', budget_reserved: '已保留收尾预算', wave_limit: '已达到并行派发上限',
   repair_scope: '超出本轮修正的写入范围',
 }
 
 function SchedulingEvidence({ value }: { value: unknown }) {
   const schedule = record(value)
   const decisions = Array.isArray(schedule.decisions) ? schedule.decisions.map(record) : []
-  if (!decisions.length) return <p className="cg-evidence-missing">此时点未记录调度理由。</p>
-  return <details className="cg-scheduling" open><summary>调度理由{typeof schedule.wave === 'number' ? ` · 第 ${schedule.wave} 波` : ''}</summary>
-    {typeof schedule.strategyVersion === 'string' && <p>策略 <code>{schedule.strategyVersion}</code>{schedule.tokenScope === 'run_only' && ' · 配置排序使用任务占用数'}</p>}
+  if (!decisions.length) return <p className="cg-evidence-missing">此时点未记录派发理由。</p>
+  return <details className="cg-scheduling" open><summary>派发理由{typeof schedule.dispatchIndex === 'number' ? ` · 派发序号 ${schedule.dispatchIndex}` : ''}</summary>
+    {schedule.tokenScope === 'run_only' && <p>配置排序使用任务占用数。</p>}
     <ul className="cg-evidence-list">{decisions.map(decision => {
       const profiles = Array.isArray(decision.profiles) ? decision.profiles.map(record) : []
       const selected = decision.outcome === 'selected', reason = typeof decision.reason === 'string' ? decision.reason : ''
       const missing = (value: unknown) => Array.isArray(value) ? value.filter(item => typeof item === 'string').join('、') : ''
-      return <li key={String(decision.task_id)}><strong>{String(decision.task_id)} · {selected ? '已派发' : decision.outcome === 'deferred' ? '本波未派发' : '派发状态未记录'}</strong>
+      return <li key={String(decision.task_id)}><strong>{String(decision.task_id)} · {selected ? '已派发' : decision.outcome === 'deferred' ? '此次未派发' : '派发状态未记录'}</strong>
         {reason && <p>原因 · {Object.hasOwn(scheduleReasons, reason) ? scheduleReasons[reason] : reason}</p>}
-        {typeof decision.score === 'number' && <p>分数 {decision.score} · 优先级 {String(decision.priority ?? '—')} · 关键路径 {String(decision.critical_path_edges ?? '—')} · 已等 {String(decision.ready_wait_waves ?? '—')} 波</p>}
+        {typeof decision.score === 'number' && <p>分数 {decision.score} · 优先级 {String(decision.priority ?? '—')} · 关键路径 {String(decision.critical_path_edges ?? '—')}{typeof decision.ready_wait_waves === 'number' && ` · ${decision.ready_wait_waves} 次派发中等待`}</p>}
         {missing(decision.waiting_on) && <p>等待依赖 · {missing(decision.waiting_on)}</p>}
         {missing(decision.overlapping_paths) && <p>重叠路径 · {missing(decision.overlapping_paths)}</p>}
         {selected && typeof decision.selected_profile_id === 'string' && <p>选中配置 · {decision.selected_profile_id}</p>}
@@ -282,10 +282,14 @@ function GraphSession({ run, expanded, onToggleExpanded }: Props) {
   const sourceEvents = selected ? snapshot.visibleEvents.filter(event => selected.eventIds.includes(String(event.id))) : []
   const selectedMissing = selectedId !== null && !selected
   const activeFrame = snapshot.currentFrame
+  const controller = snapshot.nodes.find(node => node.kind === 'controller')
+  const fallbackEvidence = controller?.details.collaborationFallback
+  const fallback = fallbackEvidence ? collaborationFallbackDetails(fallbackEvidence) : null
+  const fallbackStopped = Boolean(controller?.details.collaborationStopped)
   const canPlay = frames.length > 1 && !replay.limited && pageVisible
 
   return <section className={`collaboration-graph ${expanded ? 'cg-expanded' : ''}`} aria-label="真实执行协作图">
-    <header className="cg-heading"><div><h2>任务如何推进</h2><p>从已保存的执行事件查看分工、依赖与反馈。</p></div><button className="secondary-button cg-expand" onClick={onToggleExpanded}><Glyph name={expanded ? 'collapse' : 'expand'} />{expanded ? '收起视图' : '放大查看'}</button></header>
+    <header className="cg-heading"><div><h2>任务如何推进</h2><p>从已保存的执行事件查看任务分工、依赖与反馈。</p></div><button className="secondary-button cg-expand" onClick={onToggleExpanded}><Glyph name={expanded ? 'collapse' : 'expand'} />{expanded ? '收起视图' : '放大查看'}</button></header>
     <div className="cg-toolbar"><div className="cg-view-toggle" role="group" aria-label="协作视图"><button aria-pressed={view === 'graph'} onClick={() => setView('graph')}>协作图</button><button aria-pressed={view === 'records'} onClick={() => setView('records')}>事件记录</button></div><span className={`cg-live-label ${followingLive ? 'is-live' : ''}`}>{followingLive ? '实时记录' : atLatest ? '最新记录' : '历史回放'}{playing ? ' · 播放中' : ''}</span></div>
     <div className="cg-replay" aria-label="事件回放控制">
       <label className="cg-slider-label" htmlFor={`${markerId}-cursor`}><span>{frames.length ? `事件 ${cursor + 1} / ${frames.length}` : '尚无执行事件'}</span><time>{time(activeFrame?.timestamp)}</time></label>
@@ -295,6 +299,7 @@ function GraphSession({ run, expanded, onToggleExpanded }: Props) {
     </div>
     {(replay.limited || snapshot.notice) && <p className="cg-notice" role="note">{snapshot.notice || replay.reason || '记录不足，仅能查看已保存的状态，无法还原完整过程。'}</p>}
     <div className="cg-current-frame" aria-live={playing ? 'off' : 'polite'}><span>{activeFrame?.label || '等待第一个执行事件'}</span>{activeFrame?.eventId && <small>来源事件 #{activeFrame.eventId}</small>}</div>
+    {fallback && <p className="cg-notice"><strong>{SERIAL_FALLBACK_LABEL}</strong> · {fallbackStopped ? SERIAL_FALLBACK_STOPPED_DESCRIPTION : SERIAL_FALLBACK_DESCRIPTION}{fallback.planVersion !== undefined && ` 沿用计划版本 ${fallback.planVersion}。`}</p>}
     {view === 'graph' ? <div className="cg-workspace"><div className="cg-map-area">
       {selected && <div className="cg-inspector-jump"><button className="secondary-button" aria-controls={inspectorId} onClick={showNodeDetails}>查看节点详情</button></div>}
       <div className="cg-map-scroll" tabIndex={0} aria-label="任务关系图，可滚动查看"><div className="cg-scene" ref={scene}>
@@ -307,6 +312,6 @@ function GraphSession({ run, expanded, onToggleExpanded }: Props) {
       {!snapshot.nodes.length && <div className="cg-empty"><h3>这个时点还没有任务节点</h3><p>节点只会在真实派发、工具或检查事件出现后加入。</p></div>}
     </div></div><p className="cg-map-caption">箭头表示派发、依赖、工具或反馈关系。位置不代表同时执行，也不是 Agent 私聊记录。</p></div>
       <aside id={inspectorId} className="cg-inspector" aria-label="选中节点详情">{selected ? <><div className="cg-inspector-heading"><span>{kindNames[selected.kind]}</span><h3 ref={inspectorTitle} tabIndex={-1}>{selected.label}</h3><span className="cg-state-text">{statusNames[selected.status] ?? selected.status}</span></div>{selected.agentId && <p className="cg-mono">{selected.agentId}</p>}{selected.summary && <p className="cg-node-summary">{selected.summary}</p>}<NodeFacts node={selected} />{selected.instructions && <details open><summary>任务指令</summary><p>{selected.instructions}</p></details>}{selected.writePaths.length > 0 && <div className="cg-files"><h3>文件范围</h3><ul>{selected.writePaths.map(path => <li key={path}><code>{path}</code></li>)}</ul></div>}{selected.dependsOn.length > 0 && <p className="cg-dependencies">依赖：{selected.dependsOn.join('、')}</p>}{relatedEdges.length > 0 && <details><summary>与其他节点的关系 · {relatedEdges.length}</summary><ul className="cg-relations">{relatedEdges.map(edge => <li key={edge.id}>{snapshot.nodes.find(node => node.id === edge.source)?.label ?? edge.source}<span> → {edge.label} → </span>{snapshot.nodes.find(node => node.id === edge.target)?.label ?? edge.target}</li>)}</ul></details>}<details><summary>完整节点数据</summary><pre>{pretty(selected.details)}</pre></details><details className="cg-source-events"><summary>来源事件 · {selected.eventIds.length}</summary>{sourceEvents.length ? sourceEvents.map(event => <article key={event.id}><div><strong>#{event.id} · {event.type}</strong><time>{time(event.timestamp)}</time></div><p>{event.message}</p><pre>{pretty(event.data)}</pre></article>) : <p>{snapshot.limited ? '此节点来自最终状态快照，没有可核对的逐事件来源。' : '该时点没有可展开的来源事件。'}</p>}</details></> : <div className="cg-empty"><h3>{selectedMissing ? '这个节点尚未出现' : '选择一个节点'}</h3><p>{selectedMissing ? '选择已保留；回放到对应派发事件后可继续查看。' : '查看真实任务指令、文件范围和执行依据。'}</p></div>}</aside>
-    </div> : <div className="cg-event-records" aria-label="当前时点的事件记录">{snapshot.visibleEvents.length ? snapshot.visibleEvents.map(event => <details className={String(event.id) === activeFrame?.eventId ? 'is-current' : ''} key={event.id}><summary><span>#{event.id} · {event.message}</span><time>{time(event.timestamp)}</time></summary><p className="cg-event-type">{event.type}{event.node_id ? ` · ${event.node_id}` : ''}</p><pre>{pretty(event.data)}</pre></details>) : <div className="cg-empty"><h3>没有逐事件记录</h3><p>{replay.reason || '此时点尚未发生可显示的执行事件。'}</p></div>}</div>}
+    </div> : <div className="cg-event-records" aria-label="当前时点的事件记录">{snapshot.visibleEvents.length ? snapshot.visibleEvents.map(event => <details className={String(event.id) === activeFrame?.eventId ? 'is-current' : ''} key={event.id}><summary><span>#{event.id} · {executionEventMessage(event)}</span><time>{time(event.timestamp)}</time></summary><p className="cg-event-type">{event.type}{event.node_id ? ` · ${event.node_id}` : ''}</p><pre>{pretty(event.data)}</pre></details>) : <div className="cg-empty"><h3>没有逐事件记录</h3><p>{replay.reason || '此时点尚未发生可显示的执行事件。'}</p></div>}</div>}
   </section>
 }

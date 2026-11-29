@@ -21,8 +21,9 @@ from .autonomous_model import (AutonomousModel, ModelBudgetExceeded, ModelProtoc
                                canonical_sha256, freeze_configuration, merge_acceptance, validate_project_tool,
                                OPTIONAL_TASK_FIELDS, validate_task_schedule, validate_work)
 from .autonomous_scheduler import AutonomousScheduler, STRATEGY_VERSION, freeze_worker_estimates
-from .collaboration_contract import (CONTRACT_FIELDS, ROLLING_POLICY, artifact_inputs, bind_reads,
-                                     input_scope, validate_task_contract)
+from .collaboration_contract import (CONTRACT_FIELDS, INTELLIGENT_COLLABORATION, ROLLING_POLICY,
+                                      SERIAL_FALLBACK, artifact_inputs, bind_reads, input_scope,
+                                      validate_task_contract)
 from .autonomous_sandbox import (AutonomousSandbox, SandboxApplyEvidenceError, SandboxIntegrityError,
                                  VerificationCancelled, _sources, _path)
 from .completion_gate import (ROLES, VerificationEvidenceError, completion_gate, digest, environment_of,
@@ -60,6 +61,10 @@ def budget_config(value=None):
 
 class DecisionRejected(ValueError):
     """Recoverable controller decision, recorded separately from format retries."""
+
+
+class CollaborationDispatchUnavailable(RuntimeError):
+    """The host's parallel selection failed before any task could be sent."""
 
 
 def _accepts_work(run):
@@ -104,6 +109,7 @@ class AutonomousEngine:
         frozen = self.sandbox.validate_bundle(bundle)
         limits = budget_config(budget)
         run = dict(id=run_id or uuid4().hex, engine=self.revision, mode="live", status="queued",
+                   execution_policy=ROLLING_POLICY, collaboration_mode=INTELLIGENT_COLLABORATION,
                    requirement=frozen["requirement"], bundle=deepcopy(frozen), budget=limits,
                    finishing_budget=freeze_policy(limits),
                    created_at=now(), updated_at=now(), applied=False,
@@ -116,7 +122,7 @@ class AutonomousEngine:
         run["bundle_sha256"] = hashlib.sha256(json.dumps(frozen, ensure_ascii=False,
                                                          sort_keys=True).encode()).hexdigest()
         self._persist_new_run(run)
-        self.store.event(run["id"], "created", "建立独立的动态编排运行", data={
+        self.store.event(run["id"], "created", "已建立多 Agent 智能协同运行", data={
             "engine": self.revision, "bundle_sha256": run["bundle_sha256"],
             "provenance": frozen["provenance"], "budget": limits})
         if frozen['provenance'].get('web'):
@@ -129,6 +135,7 @@ class AutonomousEngine:
             raise ValueError("需求必须为 1 至 8000 字符")
         limits = budget_config(budget)
         run = dict(id=run_id or uuid4().hex, engine=self.revision, mode="live", status="queued",
+                   execution_policy=ROLLING_POLICY, collaboration_mode=INTELLIGENT_COLLABORATION,
                    requirement=requirement.strip(), bundle=None, bundle_sha256=None, budget=limits,
                    finishing_budget=freeze_policy(limits),
                    created_at=now(), updated_at=now(), applied=False,
@@ -179,19 +186,17 @@ class AutonomousEngine:
         configuration_sha256 = canonical_sha256({"profiles": profile_snapshot, "knowledge": knowledge_snapshot})
         maintenance = (self.maintainer_suites.freeze(frozen) if self.maintainer_suites is not None
                        else {"required": False})
-        policy = getattr(self.runtime, "settings", {}).get("execution_policy",
-                                                            os.getenv("AGENTFORGE_EXECUTION_POLICY"))
-        rolling = {"execution_policy": ROLLING_POLICY} if policy == "rolling" and not frozen.get("web") else {}
-        if rolling and os.getenv("AGENTFORGE_ROLLING_RANKING") == "elapsed":
+        ranking = {}
+        if os.getenv("AGENTFORGE_ROLLING_RANKING") == "elapsed":
             settings = self.runtime.settings
-            rolling["rolling_worker_estimates_ms"] = freeze_worker_estimates(
+            ranking["rolling_worker_estimates_ms"] = freeze_worker_estimates(
                 self.store.runs(), settings.get("model"), settings.get("base_url"))
         run = self.create_run_from_requirement(requirement, budget, run_id=run_id, project_fields=dict(
             project_context=frozen, project_id=frozen["project_id"], base_revision_id=frozen["id"],
             profile_snapshot=profile_snapshot, knowledge_snapshot=knowledge_snapshot,
             configuration_sha256=configuration_sha256, verification_policy=maintenance,
             candidate_origin="imported_baseline",
-            summary="已冻结项目版本与配置，准备按现有源码实施需求", **rolling))
+             summary="已冻结项目版本与配置，准备按现有源码实施需求", **ranking))
         self.store.event(run["id"], "project_revision_frozen", "已冻结项目基线、Agent配置和知识资料",
                          data={"project_id": frozen["project_id"], "revision_id": frozen["id"], "number": frozen["number"],
                                "source_sha256": frozen["source_sha256"], "configuration_sha256": configuration_sha256,
@@ -472,7 +477,7 @@ class AutonomousEngine:
                     notices.append(dict(type="interrupted_recovery",
                                         message="补齐前代运行收尾，未重新发送请求", data=detail))
             if not has_terminal:
-                notices.append(dict(type="terminal", message="动态编排运行结束", data={
+                notices.append(dict(type="terminal", message="开发运行结束", data={
                     "status": fields.get("status", run["status"]), "summary": fields.get("summary", run["summary"]),
                     "publication": run.get("publication")}))
             if not has_release:
@@ -764,18 +769,35 @@ class AutonomousEngine:
         """Settle completed workers, then fill the slots that their commits unlock."""
         active = {}
         budget_stop = None
+        dispatch_failure = None
         try:
             while True:
                 run = self.store.run(run_id)
                 if not _accepts_work(run):
                     raise asyncio.CancelledError()
                 reason = budget_stop or finishing_reason(run, self._seconds_left(run_id))
-                retry = await self._start_ready_rolling(run, active) if not reason else False
-                if retry:
-                    continue  # Invalid artifact inputs can leave capacity for another ready task.
+                if not reason and dispatch_failure is None:
+                    try:
+                        if await self._start_ready_rolling(run, active):
+                            continue  # Invalid inputs can leave capacity for another ready task.
+                    except CollaborationDispatchUnavailable as exc:
+                        dispatch_failure = exc
                 if not active:
                     if reason:
                         raise FinishingBudgetReached(str(reason))
+                    pending = [task["id"] for task in run["task_graph"] if task["status"] == "pending"]
+                    if dispatch_failure is not None and pending:
+                        await self._activate_serial_fallback(run_id, dispatch_failure)
+                        dispatch_failure = None
+                        continue
+                    if pending and run.get("collaboration_mode") == SERIAL_FALLBACK:
+                        summary = "单行模式下原计划暂无可执行任务，已暂停并保留进度。"
+                        event = dict(type="collaboration_stopped", message=summary,
+                                     data={"plan_version": run["plan_revision"], "pending_task_ids": pending})
+                        if not self.store.commit_run_transition(run_id, lambda current: (
+                                {"status": "needs_human", "summary": summary}, [], [event]
+                        ) if _accepts_work(current) else None):
+                            raise asyncio.CancelledError()
                     return
                 done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
                 for future in list(active):
@@ -801,17 +823,75 @@ class AutonomousEngine:
             finally:
                 self.scheduler.release_run(run_id)
 
+    async def _activate_serial_fallback(self, run_id, dispatch_failure):
+        run = self.store.run(run_id)
+        if not _accepts_work(run):
+            raise asyncio.CancelledError()
+        if any(item.run_id == run_id for item in self.scheduler.reservations):
+            raise SandboxIntegrityError("无法确认原协同派发已释放，暂停本次运行。")
+
+        def settled(current):
+            metrics = current["model_metrics"]
+            return (not any(task["status"] == "running" for task in current["task_graph"])
+                    and not any(metrics.get(key, 0) for key in ("in_flight", "reserved_tokens", "unknown_usage_calls"))
+                    and metrics.get("metrics_complete", True))
+
+        if not settled(run):
+            raise RuntimeErrorSafe("无法确认在途任务或模型调用已结算，暂停本次运行。")
+        candidate_sha256 = await self.sandbox.fingerprint(run_id)
+        plan_version = run["plan_revision"]
+        failure_type = type(dispatch_failure.__cause__).__name__
+
+        def transition(current):
+            if (not _accepts_work(current) or not settled(current)
+                    or current.get("collaboration_mode") != INTELLIGENT_COLLABORATION
+                    or current["plan_revision"] != plan_version
+                    or current.get("candidate_snapshot_sha256") != run.get("candidate_snapshot_sha256")):
+                return None
+            graph = current["task_graph"]
+            event = dict(type="collaboration_fallback", message="并行派发不可用，已进入单行模式", data={
+                "reason": "parallel_dispatch_unavailable", "error_type": failure_type,
+                "plan_version": plan_version, "candidate_sha256": candidate_sha256,
+                "completed_task_ids": [task["id"] for task in graph if task["status"] == "succeeded"],
+                "pending_task_ids": [task["id"] for task in graph if task["status"] == "pending"],
+            })
+            return {"collaboration_mode": SERIAL_FALLBACK}, [], [event]
+
+        if not self.store.commit_run_transition(run_id, transition):
+            if not _accepts_work(self.store.run(run_id)):
+                raise asyncio.CancelledError()
+            raise SandboxIntegrityError("切换单行模式前，原计划或候选状态已变化。")
+
+    def _reserve_collaboration(self, run, graph, number, profile_tokens):
+        if run.get("collaboration_mode") == SERIAL_FALLBACK:
+            return self.scheduler.reserve_serial(run, graph, number, profile_tokens)
+        if run.get("collaboration_mode") != INTELLIGENT_COLLABORATION:
+            return self.scheduler.reserve_ready(run, graph, number, profile_tokens)
+        prior_reservations = self.scheduler.reservations.copy()
+        try:
+            return self.scheduler.reserve_ready(run, graph, number, profile_tokens)
+        except (RuntimeError, ValueError) as exc:
+            self.scheduler.release(item for item in self.scheduler.reservations - prior_reservations
+                                   if item.run_id == run["id"])
+            if isinstance(exc, RuntimeErrorSafe):
+                raise
+            raise CollaborationDispatchUnavailable() from exc
+
     async def _start_ready_rolling(self, run, active):
         run_id = run["id"]
         number = run.get("rolling_dispatches", 0) + 1
         graph = deepcopy(run["task_graph"])
+        if not any(task["status"] == "pending" for task in graph):
+            return False
         schedulable = [{**task, "status": "repair_scope"}
                        if task["status"] == "pending" and not self._repair_paths_allowed(run, task["write_paths"])
                        else task for task in graph]
         tokens = getattr(self.model, "profile_reserved_tokens", None)
-        selected, decisions = self.scheduler.reserve_ready(run, schedulable, number, tokens() if callable(tokens) else None)
+        selected, decisions = self._reserve_collaboration(run, schedulable, number, tokens() if callable(tokens) else None)
         data = {"schema_version": 1, "run_id": run_id, "wave": number,
                 "strategy_version": ROLLING_POLICY, "decisions": decisions}
+        if "collaboration_mode" in run:
+            data["collaboration_mode"] = run["collaboration_mode"]
         if not selected:
             if not active and decisions:
                 self.store.event(run_id, "schedule_decision", "未找到可派发的任务", data=data)
@@ -851,7 +931,9 @@ class AutonomousEngine:
                 data["tasks"] = [{"id": task["id"], "agent_id": task["agent_id"],
                                   "write_paths": task["write_paths"], "assignment_id": task["ticket"]["assignment_id"]}
                                  for task, _, _ in planned]
-                events.append(dict(type="dispatch", message="向就绪任务分配子 Agent", data=data))
+                message = ("单行模式按原计划派发任务" if run.get("collaboration_mode") == SERIAL_FALLBACK
+                           else "智能分工：向就绪任务分配子 Agent")
+                events.append(dict(type="dispatch", message=message, data=data))
             work = [task for task, _, _ in planned]
             def transition(current):
                 if (not _accepts_work(current) or current.get("plan_revision") != run["plan_revision"]
@@ -959,7 +1041,7 @@ class AutonomousEngine:
         data = {"schema_version": 1, "run_id": run_id, "wave": wave, "strategy_version": STRATEGY_VERSION,
                 "token_load_scope": "profile" if profile_tokens is not None else "run_only", "decisions": decisions}
         if not chosen:
-            self.store.event(run_id, "schedule_decision", "本波暂无可派发任务", data=data)
+            self.store.event(run_id, "schedule_decision", "本轮暂无可派发任务", data=data)
             reasons = ", ".join(f"{item['task_id']}:{item['reason']}" for item in decisions)
             raise DecisionRejected("No ready tasks: cancel/replace failed dependencies or dispatch new tasks"
                                    + (f" ({reasons})" if reasons else ""))
@@ -1408,6 +1490,8 @@ class AutonomousEngine:
     async def _action(self, run_id, decision):
         run = self.store.run(run_id)
         action = decision["action"]
+        if run.get("collaboration_mode") == SERIAL_FALLBACK and action in {"edit", "tool", "dispatch", "cancel"}:
+            raise DecisionRejected("单行模式沿原计划执行。可以继续执行、验收、完成或停止。")
         if action in {"edit", "tool", "dispatch", "continue"}:
             self._require_development(run)
         if action == "edit":

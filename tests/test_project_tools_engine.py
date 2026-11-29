@@ -57,6 +57,8 @@ def test_main_direct_edit_invalidates_finish_and_preserves_history(tmp_path):
         event = next(e for e in engine.store.events(run["id"]) if e["type"] == "main_edit")
         assert event["data"]["before_sha256"] == old_hash
         assert event["data"]["after_sha256"] != old_hash
+        assert event["data"]["after_sha256"] == saved["candidate_snapshot_sha256"]
+        assert await engine.sandbox.fingerprint(run["id"]) == saved["candidate_snapshot_sha256"]
         assert event["data"]["changed_paths"] == ["report.py"]
         with pytest.raises(DecisionRejected, match="independent Docker"):
             await engine._action(run["id"], action("finish"))
@@ -83,7 +85,8 @@ def test_existing_path_cannot_be_reintroduced_with_case_alias(tmp_path):
         run = await prepared(engine)
         with pytest.raises(DecisionRejected, match="大小写"):
             await engine._action(run["id"], {"action": "edit", "summary": "bad alias", "files": {"REPORT.py": "changed"}})
-        assert engine.sandbox.applied == []
+        assert not engine.sandbox.snapshots
+        assert await engine.sandbox.fingerprint(run["id"]) == run["verified_hash"]
     asyncio.run(scenario())
 
 
@@ -95,7 +98,8 @@ def test_direct_edit_waits_for_delegated_tasks(tmp_path, status):
         engine.store.update_run(run["id"], task_graph=[{**task("unfinished", ["other.py"]), "status": status}])
         with pytest.raises(DecisionRejected, match="active delegated"):
             await engine._action(run["id"], edit())
-        assert engine.sandbox.applied == []
+        assert not engine.sandbox.snapshots
+        assert await engine.sandbox.fingerprint(run["id"]) == run["verified_hash"]
     asyncio.run(scenario())
 
 

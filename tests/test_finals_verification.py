@@ -348,7 +348,8 @@ def test_d3_repair_defers_preexisting_tasks_and_only_released_candidate_contains
 
     async def scenario():
         app, engine, client, _ = setup(tmp_path, [
-            decision("dispatch", tasks=[task("prepare", "numbers.py", 2), task("parked", "notes.py", 2)]),
+            decision("dispatch", tasks=[task("prepare", "numbers.py", 2),
+                                        {**task("parked", "notes.py", 2), "required_capabilities": ["notes"]}]),
             decision("verify"), decision("dispatch", tasks=[task("fix", "numbers.py", 0)]),
             decision("cancel", task_ids=["parked"]), decision("verify"), decision("finish")])
         workers = []

@@ -29,9 +29,17 @@ export interface ExecutionReview {
   key: 'contract_review' | 'quality_review' | 'posthoc_review';
   label: string; passed: boolean | null; summary: string; issues: string[]; raw: Record<string, unknown>;
 }
+export type CollaborationMode = 'intelligent_collaboration' | 'serial_fallback'
+export const INTELLIGENT_COLLABORATION_LABEL = '多 Agent 智能协同'
+export const SERIAL_FALLBACK_LABEL = '单行模式'
+export const SERIAL_FALLBACK_DESCRIPTION = '协同无法继续，改为按原计划逐项执行。'
+export const SERIAL_FALLBACK_STOPPED_LABEL = '原计划执行已暂停'
+export const SERIAL_FALLBACK_STOPPED_DESCRIPTION = '原计划暂时没有可执行的任务，已保留进度。'
+
 export interface DynamicRecord {
   id: string; engine: string; requirement: string; status: string; mode: 'live';
   created_at: string; updated_at?: string; summary?: string; verified_hash?: string | null;
+  collaboration_mode?: CollaborationMode;
   intake?: DynamicIntake;
   project_context?: { web?: { schema?: string; [key: string]: unknown }; [key: string]: unknown };
   bundle?: { requirement: string; files: Record<string, string>; acceptance: string; provenance: Record<string, unknown> } | null;
@@ -82,6 +90,29 @@ export function currentVerification(run: Run): DynamicVerification | null {
 }
 const evidenceRecord = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value)
   ? value as Record<string, unknown> : {}
+
+export function collaborationModeLabel(mode: unknown): string | undefined {
+  if (mode === 'intelligent_collaboration') return INTELLIGENT_COLLABORATION_LABEL
+  if (mode === 'serial_fallback') return SERIAL_FALLBACK_LABEL
+}
+
+export function collaborationFallbackDetails(value: unknown) {
+  const data = evidenceRecord(value)
+  const taskIds = (items: unknown) => Array.isArray(items) && items.every((item): item is string => typeof item === 'string') ? items : undefined
+  return {
+    reason: data.reason === 'parallel_dispatch_unavailable' ? '智能协同无法继续派发任务' : typeof data.reason === 'string' ? data.reason.trim() : '',
+    planVersion: typeof data.plan_version === 'number' && Number.isSafeInteger(data.plan_version) ? data.plan_version : undefined,
+    pendingTaskIds: taskIds(data.pending_task_ids),
+    completedTaskIds: taskIds(data.completed_task_ids),
+  }
+}
+
+export function executionEventMessage(event: Event): string {
+  if (event.type === 'created' && event.message === '建立独立的动态编排运行') return '建立开发任务'
+  if (event.type === 'terminal' && event.message === '动态编排运行结束') return '开发任务已结束'
+  if (event.type === 'schedule_decision' && event.message === '本波暂无可派发任务') return '此次没有可派发的任务'
+  return event.message
+}
 
 export function verificationRoleLabel(role: unknown): string | undefined {
   if (role === 'ai_frozen') return 'AI 冻结验收'
@@ -254,7 +285,7 @@ export function dynamicResult(run: Run) {
   return { title: '本次任务尚未完成', tone: 'warning' }
 }
 export const actionNames: Record<string, string> = {
-  dispatch: '分配任务', continue: '继续执行', cancel: '调整任务', verify: '运行验收', finish: '完成检查', stop: '停止并说明原因', edit: '直接修改代码', tool: '使用项目工具',
+  dispatch: '安排任务', continue: '继续执行', cancel: '调整任务', verify: '运行验收', finish: '完成检查', stop: '停止并说明原因', edit: '直接修改代码', tool: '使用项目工具',
 }
 export function projectToolLabel(name: unknown): string {
   return ({ read_file: '读取源码', search_project: '搜索项目', run_application: '运行候选程序' } as Record<string, string>)[String(name)] ?? '项目工具'

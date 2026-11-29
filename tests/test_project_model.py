@@ -85,6 +85,7 @@ def test_profile_is_in_actual_worker_payload_and_each_http_request_evidence(tmp_
 def test_main_receives_catalog_and_can_choose_optional_profile(tmp_path):
     async def scenario():
         engine, run = setup_adapter(tmp_path)
+        run = engine.store.update_run(run["id"], status="running")
         decision = {"action": "dispatch", "summary": "use reporting profile", "tasks": [{"id": "work", "title": "report", "instructions": "report", "depends_on": [],
                     "write_paths": ["report.py"], "profile_id": "report-specialist"}]}
         engine.runtime._post = Mock(return_value=response(decision))

@@ -23,7 +23,7 @@ from .runtime import (ModelRequestBoundary, ModelRequestNotSent, ModelSendDeadli
                       post_model_in_thread, provider_response_evidence)
 from .storage import now
 from .autonomous_sandbox import validate_bundle, _sources
-from .collaboration_contract import CONTRACT_FIELDS, ROLLING_POLICY, validate_task_contract
+from .collaboration_contract import CONTRACT_FIELDS, ROLLING_POLICY, SERIAL_FALLBACK, validate_task_contract
 from .autonomous_scheduler import profile_key
 from .finishing_budget import FinishingBudgetReached, request_block_reason
 
@@ -974,6 +974,11 @@ When a blocked plan really needs to change, dispatch new work with replace_pendi
 expected_plan_revision. Replace all affected pending dependents and preserve their objectives.
 For a deliberate new attempt of a settled task, supply a new task id and followup_of. Never retry
 unknown transport outcomes. Task notes may clarify the goal but never change file or tool permissions.
+"""
+            if run.get("collaboration_mode") == SERIAL_FALLBACK:
+                prompt += """
+The host switched to one task at a time on the existing plan. Only continue, verify, finish,
+or stop is allowed. Stop if delivery would require changes to that plan.
 """
             def validator(value):
                 return validate_decision(value, scoped=True)

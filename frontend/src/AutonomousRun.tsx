@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { Run } from './types'
-import { acceptanceScope, actionNames, completionGateLabel, currentVerification, displayStatus, dynamicData, dynamicProgress, dynamicResult, dynamicStateNames, executionReviews, gateReasonLabel, generatedAcceptance, hasCandidateProject, isAutonomousNetworkFailure, isWebRun, projectActivity, publicationLabel, recordedVerifications, reviewProblems, verificationIdentity, verificationLabel, verificationRoleLabel, verificationStatusLabel } from './autonomous'
+import { acceptanceScope, actionNames, collaborationFallbackDetails, collaborationModeLabel, completionGateLabel, currentVerification, displayStatus, dynamicData, dynamicProgress, dynamicResult, dynamicStateNames, executionReviews, gateReasonLabel, generatedAcceptance, hasCandidateProject, isAutonomousNetworkFailure, isWebRun, projectActivity, publicationLabel, recordedVerifications, reviewProblems, SERIAL_FALLBACK_DESCRIPTION, SERIAL_FALLBACK_LABEL, SERIAL_FALLBACK_STOPPED_DESCRIPTION, verificationIdentity, verificationLabel, verificationRoleLabel, verificationStatusLabel } from './autonomous'
 import type { DynamicVerification } from './autonomous'
 
 export type DynamicPanel = 'changes' | 'validation' | 'activity' | 'project' | 'graph' | null
@@ -32,6 +32,12 @@ export function AutonomousThread({ run, elapsed, onPanel, onNewTask, onRevise, o
   const projectRevision = record(value.project_context), publication = record(value.publication)
   const published = publicationLabel(publication)
   const projectRun = typeof value.project_id === 'string'
+  const fallbackEvent = run.events?.filter(event => event.type === 'collaboration_fallback').at(-1)
+  const fallback = collaborationFallbackDetails(fallbackEvent?.data)
+  const fallbackStopped = run.events?.some(event => event.type === 'collaboration_stopped')
+  const inFallback = value.collaboration_mode === 'serial_fallback' || !!fallbackEvent
+  const mode = collaborationModeLabel(inFallback ? 'serial_fallback' : value.collaboration_mode)
+  const taskHeading = value.collaboration_mode === 'intelligent_collaboration' && !inFallback ? '智能分工' : '任务分工'
   const profiles = Array.isArray(value.profile_snapshot) ? value.profile_snapshot.map(record) : []
   const knowledge = Array.isArray(value.knowledge_snapshot) ? value.knowledge_snapshot.map(record) : []
   const directActivities = (run.events ?? []).flatMap(event => { const activity = projectActivity(event); return activity ? [{ event, ...activity }] : [] })
@@ -41,11 +47,19 @@ export function AutonomousThread({ run, elapsed, onPanel, onNewTask, onRevise, o
     return data?.decision?.index
   }))
   return <div className="conversation-thread autonomous-thread">
-    <div className="thread-topline"><span>{new Date(run.created_at).toLocaleString('zh-CN', { hour12: false })}</span><span className="run-mode live">真实模型 · {webRun ? 'Web 项目迭代' : projectRun ? '项目迭代' : '动态编排'}</span></div>
+    <div className="thread-topline"><span>{new Date(run.created_at).toLocaleString('zh-CN', { hour12: false })}</span><span className="run-mode live">真实模型 · {mode ?? (webRun ? 'Web 项目迭代' : projectRun ? '项目迭代' : '开发任务')}</span></div>
     <article className="user-message"><span className="sr-only">你的需求</span><p>{requestPreview}</p>{requestPreview !== run.requirement && <details><summary>展开完整需求</summary><pre>{run.requirement}</pre></details>}</article>
     <article className="assistant-message">
       <div className="assistant-heading"><span className="assistant-mark" aria-hidden="true">A</span><strong>AgentForge</strong><span>主 Agent 与按需创建的子 Agent</span></div>
       <div className={`execution-summary ${running || stopping ? 'active' : ''}`} role="status" aria-live="polite"><span className={`task-dot ${displayStatus(run)}`} /><span>{stopping ? '正在停止任务并结算已有请求' : stopRequested ? '任务已停止，记录已保留' : dynamicProgress(run)}</span><small>{elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`}</small></div>
+      {inFallback && <section className="task-result warning" aria-label={SERIAL_FALLBACK_LABEL}>
+        <h2 role="status">已切换至{SERIAL_FALLBACK_LABEL}</h2>
+        <p>{fallbackStopped ? SERIAL_FALLBACK_STOPPED_DESCRIPTION : SERIAL_FALLBACK_DESCRIPTION}</p>
+        {fallback.reason && <p><strong>切换原因</strong> · {fallback.reason}</p>}
+        {fallback.planVersion !== undefined && <p>沿用计划版本 {fallback.planVersion}</p>}
+        {fallback.pendingTaskIds && <p>切换时待执行 · {fallback.pendingTaskIds.join('、') || '无'}</p>}
+        {fallback.completedTaskIds && <p>切换时已完成 · {fallback.completedTaskIds.join('、') || '无'}</p>}
+      </section>}
       {running && !stopRequested && <button type="button" className="secondary-button" disabled={stopPending} onClick={onStop}>{stopPending ? '正在提交停止请求' : '停止任务'}</button>}
       {projectRun && <details className="model-plan"><summary>项目基线与本次协作配置</summary><p>基于项目版本 {String(projectRevision.number ?? '未记录')}，保留已有实现与回归验收。{published ? ` ${published}。` : '项目版本保存结果以实际记录为准。'}{typeof publication.reason === 'string' && publication.reason}</p><h3>冻结的协作配置</h3>{profiles.length ? <ul>{profiles.map(profile => <li key={`${profile.id}-${profile.version}`}>{String(profile.name ?? profile.id)} · v{String(profile.version)}{profile.enabled === false ? ' · 已停用' : ''}</li>)}</ul> : <p>本次没有绑定额外协作配置。</p>}<h3>冻结的项目资料</h3>{knowledge.length ? <ul>{knowledge.map(document => <li key={`${document.id}-${document.version}`}>{String(document.title ?? document.id)} · v{String(document.version)}</li>)}</ul> : <p>本次没有绑定项目资料。</p>}<p className="muted">上述版本在创建任务时固定；后续编辑不改变这份运行记录。实际资料检索和配置使用以过程事件为准。</p><details><summary>完整版本、配置与资料依据</summary><pre>{pretty({ base_revision_id: value.base_revision_id, configuration_sha256: value.configuration_sha256, profiles: value.profile_snapshot, knowledge: value.knowledge_snapshot, publication: value.publication })}</pre></details></details>}
       {!networkFailure && ['failed', 'blocked'].includes(run.status) && run.summary && <p className="latest-progress warning-text"><strong>停止原因：</strong>{run.summary}</p>}
@@ -54,7 +68,7 @@ export function AutonomousThread({ run, elapsed, onPanel, onNewTask, onRevise, o
       {!tasks.length && <button className="details-link" onClick={() => onPanel('graph')}>查看协作图</button>}
       {directActivities.length > 0 && <details className="execution-steps"><summary><span>主 Agent 的修改与工具操作</span><span>{directActivities.length} 条实际记录</span></summary><ol>{directActivities.map(({ event, label, summary }, index) => <li key={event.id}><span className="step-indicator">{index + 1}</span><span>{label}<small>{summary}</small></span><time>{formatTime(event.timestamp)}</time></li>)}</ol><button className="text-button" onClick={() => onPanel('activity')}>查看输入、输出和源码指纹</button></details>}
       {(value.intake?.specification || assumptions.length > 0) && <details className="model-plan intake-summary"><summary>需求理解与接口约定</summary><p>{value.intake?.specification}</p>{assumptions.length > 0 && <><h3>本次采用的假设</h3><ul>{assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul></>}</details>}
-      {tasks.length > 0 && <section className="autonomous-task-list" aria-label="动态任务分工"><div className="section-line"><h3>任务分工</h3><div className="task-map-entry"><span className="muted">{tasks.filter(task => task.status === 'succeeded').length} / {tasks.length} 已完成</span><button className="text-button" onClick={() => onPanel('graph')}>查看协作图</button></div></div><ol>{tasks.map(task => <li className={`autonomous-task ${task.status}`} key={task.id}>
+      {tasks.length > 0 && <section className="autonomous-task-list" aria-label={taskHeading}><div className="section-line"><h3>{taskHeading}</h3><div className="task-map-entry"><span className="muted">{tasks.filter(task => task.status === 'succeeded').length} / {tasks.length} 已完成</span><button className="text-button" onClick={() => onPanel('graph')}>查看协作图</button></div></div><ol>{tasks.map(task => <li className={`autonomous-task ${task.status}`} key={task.id}>
         <div className="section-line"><strong>{task.title}</strong><span className={task.status === 'failed' ? 'warning-text' : task.status === 'succeeded' ? 'success-text' : 'muted'}>{dynamicStateNames[task.status] ?? task.status}</span></div>
         <p className="task-meta">{task.agent_id}{task.profile_id ? ` · ${String(profiles.find(profile => profile.id === task.profile_id)?.name ?? task.profile_id)} v${task.profile_version ?? '?'}` : ''}{task.depends_on.length > 0 ? ` · 依赖：${task.depends_on.map(id => tasks.find(other => other.id === id)?.title ?? id).join('、')}` : ' · 可独立执行'}</p>
         {task.result?.summary && <p className="task-result-preview">{task.result.summary}</p>}{task.error && <p className="warning-text">{task.error}</p>}

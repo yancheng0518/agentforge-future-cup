@@ -6,7 +6,6 @@ These tests are not live model, Docker, or natural-repair evidence.
 """
 import asyncio
 from copy import deepcopy
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -18,7 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 from agentforge.app import create_app
-from agentforge.autonomous_sandbox import validate_bundle
+from agentforge.autonomous_sandbox import AutonomousSandbox
 from test_engine import StubRuntime
 
 
@@ -43,39 +42,20 @@ PREPARED = {"status": "ready", "summary": "UNIT FAKE preparation",
 REVIEW_OK = {"passed": True, "issues": [], "summary": "UNIT FAKE semantic review; not real model evidence"}
 
 
-class TextOnlySandbox:
+class TextOnlySandbox(AutonomousSandbox):
     """Intentional simulation: isolated=True is a fake gate input, not evidence."""
-    validate_bundle = staticmethod(validate_bundle)
-
-    def __init__(self):
-        self.files = {}
-        self.bundles = {}
+    def __init__(self, runtime, store):
+        super().__init__(runtime, store=store)
         self.test_results = []
         self.apply_calls = []
         self.passing_sources = {GOOD}
 
-    async def prepare(self, run_id, bundle):
-        self.bundles[run_id] = deepcopy(bundle)
-        self.files[run_id] = deepcopy(bundle["files"])
-        return {"simulation": True}
-
-    async def read(self, run_id):
-        if run_id not in self.files:
-            raise FileNotFoundError("Unit candidate unprepared")
-        return deepcopy(self.files[run_id])
-
-    async def fingerprint(self, run_id):
-        return hashlib.sha256(json.dumps(await self.read(run_id), ensure_ascii=False,
-                                         sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-    async def apply(self, run_id, files, allowed_paths):
-        assert set(files) <= set(allowed_paths)
+    async def stage_candidate(self, run_id, files, allowed_paths):
         self.apply_calls.append(deepcopy(files))
-        self.files[run_id].update(files)
-        return {"simulation": True, "candidate_sha256": await self.fingerprint(run_id)}
+        return await super().stage_candidate(run_id, files, allowed_paths)
 
     async def test(self, run_id):
-        passed = self.files[run_id].get("tally.py") in self.passing_sources
+        passed = (await self.read(run_id)).get("tally.py") in self.passing_sources
         result = {"status": "passed" if passed else "failed", "exit_code": 0 if passed else 1,
                   "isolated": True, "test_count": 3, "stdout": "UNIT SIMULATION, NOT DOCKER",
                   "stderr": "" if passed else "UNIT SIMULATED candidate mismatch"}
@@ -114,7 +94,7 @@ def setup_app(tmp_path, responses):
                              "finish_reason": "stop"}], "usage": {"total_tokens": 7}}
 
     engine.runtime._post = Mock(side_effect=post)
-    engine.sandbox = TextOnlySandbox()
+    engine.sandbox = TextOnlySandbox(engine.runtime, engine.store)
     return app, engine, recorded, queue
 
 

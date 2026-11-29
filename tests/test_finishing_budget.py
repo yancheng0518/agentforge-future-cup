@@ -56,7 +56,7 @@ def test_failed_verification_preserves_candidate_without_spending_review(tmp_pat
     final = engine.store.run(run["id"])
     assert final["status"] == "needs_human" and final["verified_hash"] is None
     assert final["verifications"][-1]["status"] == "failed"
-    assert engine.sandbox.files[run["id"]]["tally.py"] == BAD
+    assert asyncio.run(engine.sandbox.read(run["id"]))["tally.py"] == BAD
     assert requests == [] and final["quality_reviews"] == []
 
 
@@ -145,7 +145,9 @@ def test_candidate_changed_during_final_review_invalidates_success(tmp_path):
     engine, run, _, _ = ready_run(tmp_path)
     spend(engine, run)
     def mutate(payload):
-        engine.sandbox.files[run["id"]]["tally.py"] += "# changed during review\n"
+        candidate = engine.sandbox._base(run["id"]) / "candidate" / "tally.py"
+        with candidate.open("a", encoding="utf-8") as stream:
+            stream.write("# changed during review\n")
         return {"choices": [{"message": {"content": json.dumps(REVIEW_OK)}, "finish_reason": "stop"}],
                 "usage": {"total_tokens": 7}}
     engine.runtime._post = Mock(side_effect=mutate)

@@ -1,4 +1,4 @@
-"""Reconcile candidate writes and Worker result receipts through isolated ASGI entry points."""
+"""Reconcile historical worker result receipts and candidate exports via ASGI."""
 
 import asyncio
 import hashlib
@@ -22,6 +22,18 @@ from agentforge.autonomous_sandbox import AutonomousSandbox
 ROOT = Path(__file__).resolve().parents[1]
 BASE = {f"{letter}.py": "value = 0\n" for letter in "abc"}
 CHANGED = "value = 1\n"
+
+
+def use_historical_scheduler(engine, monkeypatch):
+    persist = engine._persist_new_run
+
+    def persist_historical(run):
+        # These cases assert the legacy group's interruption and patch-application receipts.
+        run.pop("execution_policy", None)
+        run.pop("collaboration_mode", None)
+        return persist(run)
+
+    monkeypatch.setattr(engine, "_persist_new_run", persist_historical)
 
 
 def reject_b_success_step(engine):
@@ -86,6 +98,7 @@ def test_worker_result_receipt_matches_candidate_and_zip(tmp_path, monkeypatch, 
     async def scenario():
         shutil.copytree(ROOT / "sandbox" / "autonomous", tmp_path / "sandbox" / "autonomous")
         app, engine = make_app(tmp_path)
+        use_historical_scheduler(engine, monkeypatch)
         engine.sandbox = AutonomousSandbox(engine.runtime)
         engine.sandbox.test = AsyncMock(return_value={"status": "passed", "isolated": True, "exit_code": 0, "test_count": 1})
         tasks = [task(letter, [letter.lower() + ".py"]) for letter in "ABC"]
@@ -119,6 +132,7 @@ def test_worker_result_receipt_matches_candidate_and_zip(tmp_path, monkeypatch, 
             detail, candidate, manifest = await public_surfaces(client, run_id)
 
         run = detail["run"]
+        assert {"execution_policy", "collaboration_mode"}.isdisjoint(run)
         graph = {item["id"]: item for item in run["task_graph"]}
         steps = {item["id"]: item for item in detail["steps"]}
         interruptions = {event["node_id"]: event["data"] for event in detail["events"] if event["type"] == "task_interrupted"}
@@ -173,10 +187,11 @@ def test_worker_result_receipt_matches_candidate_and_zip(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("fault", ["result_transaction", "apply_evidence"])
-def test_unconfirmed_worker_candidate_does_not_inherit_dual_suite_pass_or_publish(tmp_path, fault):
+def test_unconfirmed_worker_candidate_does_not_inherit_dual_suite_pass_or_publish(tmp_path, monkeypatch, fault):
     async def scenario():
         app, engine, client, commands = setup(tmp_path, [decision("verify"),
             decision("dispatch", tasks=[task("B", ["numbers.py"])]), decision("verify"), decision("finish")])
+        use_historical_scheduler(engine, monkeypatch)
         changed = {"numbers.py": GOOD["numbers.py"] + "\n# Local result awaiting confirmation\n"}
         engine.model.work = AsyncMock(return_value={"summary": "Fixed local substitution", "files": changed})
         if fault == "result_transaction":
@@ -188,6 +203,7 @@ def test_unconfirmed_worker_candidate_does_not_inherit_dual_suite_pass_or_publis
             run_id = await submitted(engine, client, project)
             detail, candidate, manifest = await public_surfaces(client, run_id)
             run = detail["run"]
+            assert {"execution_policy", "collaboration_mode"}.isdisjoint(run)
             assert run["status"] == "failed" and run["publication"]["status"] == "not_saved"
             assert run["verified_hash"] is None and not manifest["verification_matches_candidate"]
             assert candidate["files"] == changed
@@ -207,10 +223,11 @@ def test_unconfirmed_worker_candidate_does_not_inherit_dual_suite_pass_or_publis
     asyncio.run(scenario())
 
 
-def test_old_interruption_without_patch_metadata_can_still_export_candidate(tmp_path):
+def test_old_interruption_without_patch_metadata_can_still_export_candidate(tmp_path, monkeypatch):
     async def scenario():
         shutil.copytree(ROOT / "sandbox" / "autonomous", tmp_path / "sandbox" / "autonomous")
         app, engine = make_app(tmp_path)
+        use_historical_scheduler(engine, monkeypatch)
         engine.sandbox = AutonomousSandbox(engine.runtime)
         run = engine.create_run({**BUNDLE, "files": BASE})
         old_step = {**task("historical", ["b.py"]), "status": "failed", "agent_id": "worker-historical"}

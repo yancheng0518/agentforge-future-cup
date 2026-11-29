@@ -1,4 +1,4 @@
-"""Independent rolling-execution cases. Worker responses and acceptance are test substitutes."""
+"""Independent collaboration cases. Worker responses, image checks and acceptance use substitutes."""
 
 import asyncio
 from contextlib import asynccontextmanager, closing
@@ -48,6 +48,15 @@ class RecordedFixture(unittest.TestCase):
     def test_other_root_result(self):
         self.assertEqual(call("beta", "value"), 20)
 """
+WEB_DEPENDENCY = {
+    "dependency_id": "d" * 64,
+    "image_id": "sha256:" + "a" * 64,
+    "lock_sha256": "e" * 64,
+    "requirements": ["Flask==3.1.3"],
+}
+WEB_FILES = {"app.py": "from flask import Flask\napp = Flask(__name__)\n"}
+INTELLIGENT = "intelligent_collaboration"
+SERIAL_FALLBACK = "serial_fallback"
 LIMIT = 5
 
 
@@ -194,19 +203,26 @@ class ControlledProjectModel:
 
 
 @asynccontextmanager
-async def workbench(tmp_path, tasks, *, rolling=True, outputs=None):
+async def workbench(tmp_path, tasks, *, web=False, outputs=None):
     data_dir = tmp_path / "data"
     app = create_app(ROOT, data_dir, StubRuntime())
     engine = app.state.autonomous_engine
     model = ControlledProjectModel(tasks, outputs)
     engine.model = model
     engine.runtime.settings.update(api_key="QA-SYNTHETIC-NO-OUTBOUND",
-                                   model="qa-local-stub", base_url="https://example.invalid",
-                                   execution_policy="rolling" if rolling else "wave")
+                                   model="qa-local-stub", base_url="https://example.invalid")
+    if web:
+        app.state.web_dependencies.resolve = Mock(return_value=deepcopy(WEB_DEPENDENCY))
     engine.runtime.health = AsyncMock(return_value={"model": {"configured": True},
                                                     "sandbox": {"available": True}})
     engine.runtime._post = Mock(side_effect=AssertionError("No model HTTP in this fixture"))
-    engine.runtime._command = AsyncMock(side_effect=AssertionError("No subprocess or Docker in this fixture"))
+    async def inspect_image(args, *, timeout):
+        expected = engine.runtime._docker_command(
+            "image", "inspect", "--format", "{{.Id}}", WEB_DEPENDENCY["image_id"])
+        assert web and args == expected and timeout == 15, "Unexpected subprocess or Docker command"
+        return 0, WEB_DEPENDENCY["image_id"], ""
+
+    engine.runtime._command = AsyncMock(side_effect=inspect_image)
 
     async def verify(run_id):
         run = engine.store.run(run_id)
@@ -233,13 +249,23 @@ async def workbench(tmp_path, tasks, *, rolling=True, outputs=None):
                     event.set()
     finally:
         engine.runtime._post.assert_not_called()
-        engine.runtime._command.assert_not_called()
+        if web:
+            engine.runtime._command.assert_awaited_once()
+        else:
+            engine.runtime._command.assert_not_called()
+
+
+async def import_project(client, *, web=False):
+    body = {"name": "Collaboration QA fixture", "files": FILES}
+    if web:
+        body.update(files=WEB_FILES, web={"dependency_id": WEB_DEPENDENCY["dependency_id"], "entrypoint": "app.py"})
+    imported = await client.post("/api/projects/import", json=body)
+    assert imported.status_code == 201, imported.text
+    return imported.json()
 
 
 async def submit_project(client):
-    imported = await client.post("/api/projects/import", json={"name": "Rolling QA fixture", "files": FILES})
-    assert imported.status_code == 201, imported.text
-    project = imported.json()
+    project = await import_project(client)
     response = await client.post(f"/api/projects/{project['id']}/runs", json={
         "requirement": "Update the fixture modules while preserving the existing project files.",
         "base_revision_id": project["head_revision_id"],
@@ -272,6 +298,7 @@ def test_rolling_project_refills_only_after_durable_predecessor(tmp_path):
             project, run = await submit_project(client)
             run_id = run["id"]
             assert run["execution_policy"] == "rolling-v1"
+            assert run["collaboration_mode"] == INTELLIGENT
             await asyncio.gather(model.wait_started("a"), model.wait_started("b"))
             assert model.active == {"a", "b"}
             assert completed_task_ids(data_dir, run_id) == set()
@@ -316,6 +343,7 @@ def test_rolling_project_refills_only_after_durable_predecessor(tmp_path):
             final = await terminal(engine, run_id)
             assert final["status"] == "succeeded", final["summary"]
             assert final["execution_policy"] == "rolling-v1"
+            assert final["collaboration_mode"] == INTELLIGENT
             assert len(model.start_order) == len(set(model.start_order)) == 4
             assert model.peak_active == 2
             note_events = [event for event in engine.store.events(run_id) if event["type"] == "task_note_added"]
@@ -329,6 +357,8 @@ def test_rolling_project_refills_only_after_durable_predecessor(tmp_path):
             assert archive[-1]["source_sha256"] == final["verified_hash"] == fingerprint(expected)
 
     asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("reads", [("alpha.py",), None], ids=["declared-read", "unknown-read"])
 def test_worker_read_conflict_defers_while_other_ready_task_refills(tmp_path, reads):
     async def scenario():
@@ -356,6 +386,8 @@ def test_worker_read_conflict_defers_while_other_ready_task_refills(tmp_path, re
             final = await terminal(engine, run_id)
             assert final["status"] == "succeeded", final["summary"]
             assert model.peak_active == 2 and not engine.scheduler.reservations
+            assert final["collaboration_mode"] == INTELLIGENT
+            assert all(event["type"] != "collaboration_fallback" for event in engine.store.events(run_id))
 
     asyncio.run(scenario())
 
@@ -380,6 +412,8 @@ def test_failed_worker_does_not_enable_its_dependents_or_publish(tmp_path, outpu
             assert not model.started["c"].is_set() and not model.started["d"].is_set()
             steps = {step["id"]: step["status"] for step in final["task_graph"]}
             assert steps["a"] == "failed"
+            assert final["collaboration_mode"] == INTELLIGENT
+            assert all(event["type"] != "collaboration_fallback" for event in engine.store.events(run_id))
             assert (await engine.sandbox.read(run_id))["unrelated.py"] == FILES["unrelated.py"]
             assert "a" not in completed_task_ids(data_dir, run_id)
             assert [revision["number"] for revision in await revisions(client, project)] == [1]
@@ -388,34 +422,24 @@ def test_failed_worker_does_not_enable_its_dependents_or_publish(tmp_path, outpu
     asyncio.run(scenario())
 
 
-def test_existing_wave_policy_keeps_barrier_and_historical_replay(tmp_path):
+def test_historical_wave_record_replays_after_restart(tmp_path):
     async def scenario():
-        async with workbench(tmp_path, fixture_graph(declared_reads=False), rolling=False) as (client, engine, model, data_dir):
-            engine.store.create_run({"id": "original-history", "status": "succeeded"})
-            engine.store.event("original-history", "dispatch", "Original event payload", data={"tasks": ["old"]})
-            original = (await client.get("/api/autonomous/runs/original-history")).json()
-            project, run = await submit_project(client)
-            run_id = run["id"]
-            assert run.get("execution_policy") != "rolling-v1"
-            engine.runtime.settings["execution_policy"] = "rolling"
-            await asyncio.gather(model.wait_started("a"), model.wait_started("b"))
-            model.release["a"].set()
-            await asyncio.wait_for(model.returned["a"].wait(), LIMIT)
-            assert not model.started["c"].is_set()
-            assert completed_task_ids(data_dir, run_id) == set()
-            model.release["b"].set()
-            await model.wait_started("c")
-            assert completed_task_ids(data_dir, run_id) == {"a", "b"}
-            model.release["c"].set()
-            await model.wait_started("d")
-            model.release["d"].set()
-            final = await terminal(engine, run_id)
-            assert final["status"] == "succeeded", final["summary"]
-            assert final.get("execution_policy") != "rolling-v1"
-            assert [revision["number"] for revision in await revisions(client, project)] == [1, 2]
-            replay = await client.get("/api/autonomous/runs/original-history")
-            assert replay.status_code == 200
-            assert replay.json() == original
+        run_id = "original-history"
+        async with workbench(tmp_path, ()) as (client, engine, _, _):
+            engine.store.create_run({"id": run_id, "engine": engine.revision, "status": "succeeded",
+                                     "task_graph": [{"id": "old", "status": "succeeded"}]})
+            engine.store.event(run_id, "dispatch", "Original event payload",
+                               data={"wave": 1, "strategy_version": "dag-priority-v1", "tasks": ["old"]})
+            engine.store.event(run_id, "terminal", "Original terminal", data={"status": "succeeded"})
+            original = await client.get(f"/api/autonomous/runs/{run_id}")
+            assert original.status_code == 200
+
+        async with workbench(tmp_path, ()) as (client, engine, model, _):
+            replay = await client.get(f"/api/autonomous/runs/{run_id}")
+            assert replay.status_code == 200 and replay.json() == original.json()
+            old = engine.store.run(run_id)
+            assert "execution_policy" not in old and "collaboration_mode" not in old
+            assert not engine.tasks and not model.start_order
 
     asyncio.run(scenario())
 
@@ -478,27 +502,206 @@ def test_rolling_finish_rejects_receipt_for_superseded_snapshot(tmp_path):
     asyncio.run(scenario())
 
 
-def test_runtime_opt_in_leaves_requirement_only_route_on_legacy_policy(tmp_path):
+@pytest.mark.parametrize("entry", ["requirement", "python", "flask"])
+def test_dispatch_policy_is_intelligent_by_default_at_native_entries(tmp_path, monkeypatch, entry):
+    monkeypatch.delenv("AGENTFORGE_EXECUTION_POLICY", raising=False)
+
     async def scenario():
-        async with workbench(tmp_path, fixture_graph()) as (client, engine, model, _):
+        async with workbench(tmp_path, (), web=entry == "flask") as (client, engine, model, _):
             model.prepare = AsyncMock(return_value={
                 "status": "needs_input",
                 "summary": "Ask for a local fixture requirement",
                 "questions": ["Which module should be updated?"],
             })
-            supplied = await client.post("/api/autonomous/requests", json={
-                "requirement": "Clarify fixture scope.",
-                "execution_policy": "rolling-v1",
-            })
-            assert supplied.status_code == 422
-            response = await client.post("/api/autonomous/requests", json={"requirement": "Clarify fixture scope."})
+            route = "/api/autonomous/requests"
+            body = {"requirement": "Clarify fixture scope."}
+            if entry != "requirement":
+                project = await import_project(client, web=entry == "flask")
+                route = f"/api/projects/{project['id']}/runs"
+                body.update(base_revision_id=project["head_revision_id"], idempotency_key="qa-default-collaboration")
+            for unsupported in ({"execution_policy": "wave"}, {"collaboration_mode": SERIAL_FALLBACK}):
+                response = await client.post(route, json={**body, **unsupported})
+                assert response.status_code == 422, response.text
+
+            response = await client.post(route, json=body)
             assert response.status_code == 201, response.text
-            original = response.json()
-            assert original.get("execution_policy") != "rolling-v1"
-            final = await terminal(engine, original["id"])
+            run = response.json()
+            assert run["execution_policy"] == "rolling-v1"
+            assert run["collaboration_mode"] == INTELLIGENT
+            final = await terminal(engine, run["id"])
             assert final["status"] == "needs_human", final["summary"]
-            assert final.get("execution_policy") != "rolling-v1"
+            assert final["execution_policy"] == "rolling-v1"
+            assert final["collaboration_mode"] == INTELLIGENT
+            detail = (await client.get(f"/api/autonomous/runs/{run['id']}")).json()
+            assert detail["run"]["collaboration_mode"] == INTELLIGENT
             assert not model.start_order
+
+    asyncio.run(scenario())
+
+
+def fail_parallel_planner_after_first_commit(engine, monkeypatch, *, partial_reservation=False):
+    fault_observed = asyncio.Event()
+    reserve = engine.scheduler.reserve_ready
+
+    def fail_before_dispatch(run, graph, dispatch_number, profile_tokens):
+        statuses = {item["id"]: item["status"] for item in run["task_graph"]}
+        if run.get("collaboration_mode") == INTELLIGENT and statuses.get("a") == "succeeded":
+            assert statuses["b"] == "running"
+            if partial_reservation:
+                selected, _ = reserve(run, graph, dispatch_number, profile_tokens)
+                assert [assignment["id"] for assignment, _ in selected] == ["c"]
+            fault_observed.set()
+            raise RuntimeError("local parallel planner unavailable")
+        return reserve(run, graph, dispatch_number, profile_tokens)
+
+    monkeypatch.setattr(engine.scheduler, "reserve_ready", fail_before_dispatch)
+    return fault_observed
+
+
+@pytest.mark.parametrize(("cancel_during_drain", "partial_reservation"), [
+    (False, False), (False, True), (True, False),
+], ids=["continuation", "partial-claim", "cancellation"])
+def test_parallel_planner_fault_drains_before_serial_fallback(
+        tmp_path, monkeypatch, cancel_during_drain, partial_reservation):
+    async def scenario():
+        graph = fixture_graph()
+        graph[-1] = {**task("d", "join.py", dependencies=("b",), reads=("beta.py",)), "priority": 2}
+        async with workbench(tmp_path, graph) as (client, engine, model, data_dir):
+            fault_observed = fail_parallel_planner_after_first_commit(
+                engine, monkeypatch, partial_reservation=partial_reservation)
+            if cancel_during_drain:
+                model.late_returns.add("b")
+
+            project, run = await submit_project(client)
+            run_id = run["id"]
+            await asyncio.gather(model.wait_started("a"), model.wait_started("b"))
+            model.release["a"].set()
+            await asyncio.wait_for(fault_observed.wait(), LIMIT)
+            assert model.active == {"b"}
+            assert completed_task_ids(data_dir, run_id) == {"a"}
+            assert not model.started["c"].is_set() and not model.started["d"].is_set()
+            assert {item.task_id for item in engine.scheduler.reservations if item.run_id == run_id} == {"b"}
+
+            if cancel_during_drain:
+                response = await client.post(f"/api/autonomous/runs/{run_id}/cancel")
+                assert response.status_code == 200, response.text
+                await asyncio.wait_for(model.cancelled["b"].wait(), LIMIT)
+            model.release["b"].set()
+
+            if cancel_during_drain:
+                final = await terminal(engine, run_id, cancellation_expected=True)
+                assert final["status"] in {"blocked", "cancelled"}
+                assert set(model.start_order) == {"a", "b"}
+                assert completed_task_ids(data_dir, run_id) == {"a"}
+                assert await engine.sandbox.read(run_id) == FILES | RESULT_FILES["a"]
+                assert [revision["number"] for revision in await revisions(client, project)] == [1]
+                assert not engine.scheduler.reservations and engine.admission.active == 0
+                return
+
+            await model.wait_started("c")
+            assert model.active == {"c"} and not model.started["d"].is_set()
+            assert completed_task_ids(data_dir, run_id) == {"a", "b"}
+            published = engine.store.run(run_id)
+            assert published["collaboration_mode"] == SERIAL_FALLBACK
+            assert published["execution_policy"] == "rolling-v1"
+            assert published["budget"] == run["budget"]
+            events = engine.store.events(run_id)
+            [fallback] = [event for event in events if event["type"] == "collaboration_fallback"]
+            assert fallback["data"]["reason"] == "parallel_dispatch_unavailable"
+            assert fallback["data"]["plan_version"] == published["plan_revision"] == 1
+            assert set(fallback["data"]["completed_task_ids"]) == {"a", "b"}
+            assert fallback["data"]["pending_task_ids"] == ["c", "d"]
+            assert fallback["data"]["candidate_sha256"] == fingerprint(FILES | RESULT_FILES["a"] | RESULT_FILES["b"])
+            assert max(identity for identity, _ in task_results(data_dir, run_id)) < fallback["id"]
+            [_first, first_serial] = [event for event in events if event["type"] == "dispatch"]
+            assert fallback["id"] < first_serial["id"]
+            assert [entry["id"] for entry in first_serial["data"]["tasks"]] == ["c"]
+            assert model.context["c"]["project"]["alpha.py"] == RESULT_FILES["a"]["alpha.py"]
+
+            model.release["c"].set()
+            await model.wait_started("d")
+            assert model.active == {"d"}
+            assert completed_task_ids(data_dir, run_id) == {"a", "b", "c"}
+            model.release["d"].set()
+            final = await terminal(engine, run_id)
+            assert final["status"] == "succeeded", final["summary"]
+            assert final["collaboration_mode"] == SERIAL_FALLBACK
+            assert model.start_order == ["a", "b", "c", "d"]
+            expected = FILES | {name: text for change in RESULT_FILES.values() for name, text in change.items()}
+            [base, version] = await revisions(client, project)
+            assert version["parent_id"] == base["id"] and version["run_id"] == run_id
+            assert version["files"] == expected
+            assert version["source_sha256"] == final["verified_hash"] == fingerprint(expected)
+            assert not engine.scheduler.reservations and engine.admission.active == 0
+
+    asyncio.run(scenario())
+
+
+def test_parallel_fault_cannot_fallback_with_unknown_model_outcome(tmp_path, monkeypatch):
+    async def scenario():
+        async with workbench(tmp_path, fixture_graph()) as (client, engine, model, data_dir):
+            fault_observed = fail_parallel_planner_after_first_commit(engine, monkeypatch)
+            project, run = await submit_project(client)
+            run_id = run["id"]
+            await asyncio.gather(model.wait_started("a"), model.wait_started("b"))
+            model.release["a"].set()
+            await asyncio.wait_for(fault_observed.wait(), LIMIT)
+            metrics = engine.store.run(run_id)["model_metrics"]
+            engine.store.update_run(run_id,
+                                    model_metrics={**metrics, "unknown_usage_calls": 1, "metrics_complete": False})
+            model.release["b"].set()
+
+            final = await terminal(engine, run_id)
+            assert final["status"] in {"failed", "needs_human", "blocked"}
+            assert final["collaboration_mode"] == INTELLIGENT
+            assert final["model_metrics"]["unknown_usage_calls"] == 1
+            assert not final["model_metrics"]["metrics_complete"]
+            assert set(model.start_order) == {"a", "b"}
+            assert completed_task_ids(data_dir, run_id) == {"a", "b"}
+            assert all(event["type"] != "collaboration_fallback" for event in engine.store.events(run_id))
+            assert [row["number"] for row in await revisions(client, project)] == [1]
+            assert not engine.scheduler.reservations and engine.admission.active == 0
+
+    asyncio.run(scenario())
+
+
+def test_serial_fallback_pauses_without_replanning_when_original_dependency_fails(tmp_path, monkeypatch):
+    async def scenario():
+        graph = fixture_graph()
+        extra = task("e", "unrelated.py")
+        out_of_plan = {"unrelated.py": "def value():\n    return 999\n"}
+        outputs = {"b": RuntimeError("B failed before returning a candidate"), "e": out_of_plan}
+        async with workbench(tmp_path, graph, outputs=outputs) as (client, engine, model, data_dir):
+            fault_observed = fail_parallel_planner_after_first_commit(engine, monkeypatch)
+            model.track_additional_tasks([extra])
+            model.release["e"].set()
+            unapproved = {"action": "dispatch", "summary": "Try to change the plan",
+                          "tasks": [extra]}
+            model.plan_updates = [unapproved]
+            project, run = await submit_project(client)
+            run_id = run["id"]
+            await asyncio.gather(model.wait_started("a"), model.wait_started("b"))
+            model.release["a"].set()
+            await asyncio.wait_for(fault_observed.wait(), LIMIT)
+            model.release["b"].set()
+            await model.wait_started("c")
+            model.release["c"].set()
+
+            final = await terminal(engine, run_id)
+            assert final["status"] == "needs_human", final["summary"]
+            assert final["collaboration_mode"] == SERIAL_FALLBACK
+            assert final["plan_revision"] == 1
+            observed = {row["id"]: row["status"] for row in final["task_graph"]}
+            assert observed == {"a": "succeeded", "b": "failed", "c": "succeeded", "d": "pending"}
+            [stopped] = [event for event in engine.store.events(run_id) if event["type"] == "collaboration_stopped"]
+            assert stopped["data"]["plan_version"] == 1
+            assert stopped["data"]["pending_task_ids"] == ["d"]
+            assert model.plan_updates == [unapproved]
+            assert model.start_order == ["a", "b", "c"]
+            assert completed_task_ids(data_dir, run_id) == {"a", "c"}
+            assert await engine.sandbox.read(run_id) == FILES | RESULT_FILES["a"] | RESULT_FILES["c"]
+            assert [row["number"] for row in await revisions(client, project)] == [1]
+            assert not engine.scheduler.reservations and engine.admission.active == 0
 
     asyncio.run(scenario())
 

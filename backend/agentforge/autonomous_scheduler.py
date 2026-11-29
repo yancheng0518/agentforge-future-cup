@@ -117,14 +117,31 @@ class AutonomousScheduler:
 
     def reserve_ready(self, run, graph, dispatch_number, profile_tokens):
         """Occupy compatible ready work while prior dispatches are still active."""
+        return self._reserve_ready(run, graph, dispatch_number, profile_tokens, serial=False)
+
+    def reserve_serial(self, run, graph, dispatch_number, profile_tokens):
+        """Reserve one task in approved plan order, subject to the same guards."""
+        return self._reserve_ready(run, graph, dispatch_number, profile_tokens, serial=True)
+
+    def _reserve_ready(self, run, graph, dispatch_number, profile_tokens, *, serial):
         run_id = run["id"]
         occupied = [reservation for reservation in self.reservations if reservation.run_id == run_id]
         counts = Counter(item.profile for item in self.reservations if item.profile is not None)
         status = {task["id"]: task["status"] for task in graph}
         pending = [(index, task) for index, task in enumerate(graph) if task["status"] == "pending"]
-        ranks = _rolling_ranks(pending, run, datetime.now(timezone.utc)) if run.get("rolling_worker_estimates_ms") else {}
-        pending.sort(key=lambda pair: (-ranks.get(pair[1]["id"], {}).get("score_ms", 0), -pair[1]["priority"], pair[0]))
-        selected, decisions = [], []
+        worker_limit = 1 if serial else run["budget"]["max_parallel"]
+        ranks = {}
+        if not serial:
+            if run.get("rolling_worker_estimates_ms"):
+                ranks = _rolling_ranks(pending, run, datetime.now(timezone.utc))
+            pending.sort(key=lambda pair: (-ranks.get(pair[1]["id"], {}).get("score_ms", 0), -pair[1]["priority"], pair[0]))
+        selected = []
+        decisions = [
+            {"task_id": task["id"], "graph_order": index, "ready": False,
+             "dependencies": task["depends_on"], "priority": task["priority"],
+             "outcome": "deferred", "reason": "repair_scope"}
+            for index, task in enumerate(graph) if task["status"] == "repair_scope"
+        ]
         for index, task in pending:
             waiting = [dependency for dependency in task["depends_on"] if status[dependency] != "succeeded"]
             decision = {"task_id": task["id"], "graph_order": index, "ready": not waiting,
@@ -145,7 +162,7 @@ class AutonomousScheduler:
                 decision["reason"] = "profile_mismatch"
             elif conflict:
                 decision["reason"] = conflict
-            elif len(occupied) >= run["budget"]["max_parallel"]:
+            elif len(occupied) >= worker_limit:
                 decision["reason"] = "worker_limit"
             else:
                 if profile is not None:

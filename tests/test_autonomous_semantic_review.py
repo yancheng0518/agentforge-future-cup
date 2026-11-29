@@ -53,7 +53,8 @@ def test_two_contract_conflicts_stop_without_freezing_or_running_workers(tmp_pat
         assert result["bundle"] is None and result["bundle_sha256"] is None
         assert len(result["contract_reviews"]) == 2 and result["contract_review"]["passed"] is False
         assert result["task_graph"] == [] and result["verifications"] == []
-        assert engine.sandbox.bundles == {} and engine.sandbox.apply_calls == []
+        assert not (engine.sandbox._base(run["id"]) / "bundle.json").exists()
+        assert engine.sandbox.apply_calls == []
         assert result["intake"]["status"] == "needs_input"
     asyncio.run(scenario())
 

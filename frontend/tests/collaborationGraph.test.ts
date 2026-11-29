@@ -22,6 +22,34 @@ const verification = (index: number, status: 'passed' | 'failed', extra = {}) =>
   candidate_hash: `hash-${index}`, candidate_origin: 'model', classification: 'natural_candidate',
   isolated: true, container_invoked: true, exit_code: status === 'passed' ? 0 : 1, ...extra })
 
+test('fallback and original plan evidence appear at the observed switch, never in earlier frames', () => {
+  const fallback = { reason: 'parallel_dispatch_unavailable', plan_version: 3, pending_task_ids: ['B'], completed_task_ids: ['A'] }
+  const value = run([event(1, 'created'), event(2, 'plan_revision', { added: [task('A'), task('B')] }),
+    event(3, 'collaboration_fallback', fallback), event(4, 'dispatch', { dispatch_index: 4, tasks: [task('B')],
+      decisions: [{ task_id: 'B', outcome: 'selected' }] })], { collaboration_mode: 'serial_fallback' })
+  assert.equal(at(value, 2).nodes[0].details.collaborationFallback, undefined)
+  assert.equal(at(value, 3).currentFrame?.label, '切换至单行模式')
+  assert.deepEqual(at(value, 3).nodes[0].details.collaborationFallback, fallback)
+  assert.equal(at(value, 3).nodes.find(node => node.id === 'task:B')?.status, 'pending')
+  assert.deepEqual(at(value, 4).nodes[0].details.collaborationFallback, fallback)
+  assert.equal((at(value, 4).nodes[0].details.scheduling as { dispatchIndex: number }).dispatchIndex, 4)
+  assert.equal(at(value, 4).nodes.find(node => node.id === 'task:B')?.status, 'running')
+})
+
+test('original plan pause is replayable at its persisted event before the terminal receipt', () => {
+  const pause = { plan_version: 2, pending_task_ids: ['B'] }
+  const value = run([event(1, 'created'), event(2, 'plan_revision', { added: [task('A'), task('B', ['A'])] }),
+    event(3, 'collaboration_fallback', { plan_version: 2, pending_task_ids: ['A', 'B'] }), event(4, 'dispatch', { tasks: [task('A')] }),
+    event(5, 'task_result', { id: 'A', status: 'failed' }), event(6, 'collaboration_stopped', pause)],
+  { collaboration_mode: 'serial_fallback', status: 'needs_human' })
+  assert.equal(at(value, 5).status, 'running')
+  assert.equal(at(value, 5).nodes[0].details.collaborationStopped, undefined)
+  assert.equal(at(value, 6).currentFrame?.label, '原计划执行已暂停')
+  assert.equal(at(value, 6).status, 'needs_human')
+  assert.deepEqual(at(value, 6).nodes[0].details.collaborationStopped, pause)
+  assert.equal(at(value, 6).nodes.find(node => node.id === 'task:B')?.status, 'pending')
+})
+
 test('scheduled decisions, paired receipts and publication appear only after their observed events', () => {
   const ai = verification(1, 'passed', { sequence: 1, verification_role: 'ai_frozen', receipt_id: 'receipt-ai' })
   const maintainer = verification(1, 'failed', { sequence: 1, verification_role: 'maintainer', receipt_id: 'receipt-maintainer' })

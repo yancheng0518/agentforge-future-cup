@@ -1,4 +1,4 @@
-"""AF-D2 normal-entry and fault-injection tests with no network or Docker."""
+"""AF-D2 historical scheduler acceptance with no network or Docker."""
 
 import asyncio
 import json
@@ -9,12 +9,26 @@ import pytest
 
 from test_autonomous_api import BUNDLE, client_for, make_app
 from test_autonomous_engine import FakeModel, FakeSandbox, action, finish_run, make_engine, task
+from agentforge.autonomous import AutonomousEngine
 from agentforge.finishing_budget import FinishingBudgetReached
 from agentforge.runtime import RuntimeErrorSafe
 
 
 FIXTURE = Path(__file__).resolve().parents[1] / "benchmarks" / "autonomous" / "finals_dag_cases.json"
 CASES = {case["id"]: case for case in json.loads(FIXTURE.read_text(encoding="utf-8"))["cases"]}
+
+
+@pytest.fixture(autouse=True)
+def historical_run_records(monkeypatch):
+    persist = AutonomousEngine._persist_new_run
+
+    def persist_historical(engine, run):
+        # AF-D2 expectations use records written before mode metadata existed.
+        run.pop("execution_policy", None)
+        run.pop("collaboration_mode", None)
+        return persist(engine, run)
+
+    monkeypatch.setattr(AutonomousEngine, "_persist_new_run", persist_historical)
 
 
 def assignments(run):
@@ -64,6 +78,7 @@ def test_fixed_dag_through_dynamic_bundle_api(tmp_path, case_id):
             response = await client.get(f"/api/autonomous/runs/{run_id}")
             detail = response.json()
             assert response.status_code == 200 and detail["run"]["status"] == "succeeded"
+            assert {"execution_policy", "collaboration_mode"}.isdisjoint(detail["run"])
             assert detail["run"]["completed_dag_waves"] == len(expected["waves"])
             waves = dispatch_records(detail["events"])
             assert [[task["id"] for task in wave["tasks"]] for wave in waves] == [row[-1] for row in expected["waves"]]

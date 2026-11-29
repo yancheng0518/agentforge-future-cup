@@ -72,8 +72,8 @@ def proposed(function="stats"):
 class ProjectSandbox(FakeSandbox):
     validate_bundle = staticmethod(validate_bundle)
 
-    def __init__(self, statuses):
-        super().__init__(statuses)
+    def __init__(self, statuses, *, store):
+        super().__init__(statuses, store=store)
         self.bundles = {}
         self.force_count = None
 
@@ -112,7 +112,7 @@ def environment(tmp_path, proposal=None, decisions=None, outputs=None, statuses=
     runtime._command = Mock(side_effect=AssertionError("No candidate or Docker execution in unit tests"))
     store = Store(tmp_path / "state.sqlite3")
     model = ProjectModel(proposal or proposed(), decisions or [action("stop")], outputs)
-    sandbox = ProjectSandbox(statuses or ["passed"])
+    sandbox = ProjectSandbox(statuses or ["passed"], store=store)
     return AutonomousEngine(store, runtime, model, sandbox)
 
 
@@ -168,16 +168,20 @@ def test_two_project_iterations_keep_source_regressions_and_new_candidates(tmp_p
         await engine.execute(first["id"])
         saved = engine.store.run(first["id"])
         assert saved["status"] == "succeeded"
+        assert saved["candidate_snapshot_sha256"] == saved["verified_hash"] == canonical_sha256({"report.py": first_source})
+        assert await engine.sandbox.read(first["id"]) == {"report.py": first_source}
         assert [v["classification"] for v in saved["verifications"]] == ["imported_baseline", "natural_candidate"]
         next_revision = revision({"report.py": first_source}, saved["bundle"]["acceptance"], number=2)
         second_source = first_source + "\ndef metrics(values):\n    return sum(values)\n"
         engine.model = ProjectModel(proposed("metrics"), [action("dispatch", tasks=[task("metrics", ["report.py"])]), action("verify"), action("finish")],
                                     {"metrics": {"summary": "UNIT second candidate", "files": {"report.py": second_source}}})
-        engine.sandbox = ProjectSandbox(["failed", "passed"])
+        engine.sandbox = ProjectSandbox(["failed", "passed"], store=engine.store)
         second = engine.create_run_from_project("新增metrics", next_revision)
         await engine.execute(second["id"])
         final = engine.store.run(second["id"])
         assert final["status"] == "succeeded"
+        assert final["candidate_snapshot_sha256"] == final["verified_hash"] == canonical_sha256({"report.py": second_source})
+        assert await engine.sandbox.read(second["id"]) == {"report.py": second_source}
         assert final["bundle"]["files"]["report.py"] == first_source
         assert final["acceptance_manifest"]["regression_test_count"] == 6
         assert final["acceptance_manifest"]["new_test_count"] == 3
@@ -216,6 +220,7 @@ def test_omitted_regression_tests_cannot_pass_imported_baseline(tmp_path):
 def test_unknown_disabled_profile_rejected_and_legacy_task_allowed(tmp_path):
     engine = environment(tmp_path)
     run = engine.create_run_from_project("task", revision(), profiles=[profile(False)])
+    run = engine.store.update_run(run["id"], status="running")
     for id in ("missing", "report-specialist"):
         with pytest.raises(DecisionRejected, match="Unknown or disabled"):
             engine._dispatch(run, action("dispatch", tasks=[{**task("work"), "profile_id": id}]))

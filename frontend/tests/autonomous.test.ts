@@ -1,12 +1,30 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { acceptanceScope, buildDynamicRequest, completionGateLabel, currentVerification, displayStatus, dynamicProgress, dynamicResult, dynamicTitle, executionReviews, generatedAcceptance, hasCandidateProject, isAutonomous, isAutonomousNetworkFailure, isWebRun, mergeHistory, needsReview, normalizeAutonomous, publicationLabel, recordedVerifications, runEndpoint, verificationLabel } from '../src/autonomous.ts'
+import { acceptanceScope, buildDynamicRequest, collaborationFallbackDetails, collaborationModeLabel, completionGateLabel, currentVerification, displayStatus, dynamicProgress, dynamicResult, dynamicTitle, executionEventMessage, executionReviews, generatedAcceptance, hasCandidateProject, isAutonomous, isAutonomousNetworkFailure, isWebRun, mergeHistory, needsReview, normalizeAutonomous, publicationLabel, recordedVerifications, runEndpoint, verificationLabel } from '../src/autonomous.ts'
 import type { DynamicRecord, DynamicVerification } from '../src/autonomous.ts'
 import type { Run } from '../src/types.ts'
 
 const record = (changes: Partial<DynamicRecord> = {}): DynamicRecord => ({ id: 'shared', engine: 'model-directed-v1', requirement: '创建物流计价工具，按重量计价', status: 'running', mode: 'live', created_at: '2026-11-08T10:00:00Z', task_graph: [], controller_decisions: [], verifications: [], ...changes })
 const verification = (changes: Partial<DynamicVerification> = {}): DynamicVerification => ({ index: 1, timestamp: '2026-11-08T10:01:00Z', status: 'passed', isolated: true, exit_code: 0, test_count: 7, candidate_hash: 'hash-1', candidate_origin: 'model', classification: 'natural_candidate', ...changes })
 const normalized = (changes: Partial<DynamicRecord> = {}) => normalizeAutonomous(record(changes))
+
+test('mode labels use recorded mode and leave preexisting runs without a new claim', () => {
+  assert.equal(collaborationModeLabel(normalized().collaboration_mode), undefined)
+  assert.equal(collaborationModeLabel(normalized({ collaboration_mode: 'intelligent_collaboration' }).collaboration_mode), '多 Agent 智能协同')
+  assert.equal(collaborationModeLabel(normalized({ collaboration_mode: 'serial_fallback' }).collaboration_mode), '单行模式')
+  assert.deepEqual(collaborationFallbackDetails({ reason: 'parallel_dispatch_unavailable', plan_version: 2, pending_task_ids: ['B'], completed_task_ids: [] }), {
+    reason: '智能协同无法继续派发任务', planVersion: 2, pendingTaskIds: ['B'], completedTaskIds: [],
+  })
+  assert.equal(collaborationFallbackDetails({ completed_task_ids: ['A', null] }).completedTaskIds, undefined)
+})
+
+test('recognized historical event copy is presented neutrally and original data remains intact', () => {
+  const event = { id: 1, type: 'schedule_decision', timestamp: '', message: '本波暂无可派发任务', data: { wave: 1 } }
+  assert.equal(executionEventMessage(event), '此次没有可派发的任务')
+  assert.equal(executionEventMessage({ ...event, message: '实际原因应保留' }), '实际原因应保留')
+  assert.equal(event.message, '本波暂无可派发任务')
+  assert.deepEqual(event.data, { wave: 1 })
+})
 
 test('the verification pane keeps both paired roles and preserves a legacy item', () => {
   const legacy = verification({ index: 1 })

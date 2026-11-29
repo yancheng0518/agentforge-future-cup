@@ -1,5 +1,5 @@
 import type { Event, Run } from './types'
-import { projectActivity, projectToolLabel, verificationRoleLabel, verificationSequence, verificationStatusLabel } from './autonomous.ts'
+import { executionEventMessage, projectActivity, projectToolLabel, SERIAL_FALLBACK_LABEL, SERIAL_FALLBACK_STOPPED_LABEL, verificationRoleLabel, verificationSequence, verificationStatusLabel } from './autonomous.ts'
 
 /** Every replay frame is an observed event, except an explicitly limited snapshot. */
 export interface ReplayFrame {
@@ -61,7 +61,9 @@ function describe(event: Event): { label: string; category: string } {
     intake_revision: ['修订验收契约', 'planning'], intake_needs_input: ['需要补充需求', 'planning'],
     intake_rejected: ['生成验收未通过检查', 'planning'], controller_decision: ['主 Agent 作出决定', 'planning'],
     decision_rejected: ['决定被拒绝，未按该决定执行', 'decision_rejected'], plan_revision: ['更新实际任务计划', 'planning'],
-    dispatch: ['分配就绪任务', 'dispatch'], schedule_decision: ['本波没有派发任务', 'dispatch'], task_result: ['子 Agent 提交结果', 'execution'],
+    dispatch: ['派发就绪任务', 'dispatch'], schedule_decision: ['此次未派发任务', 'dispatch'], task_result: ['子 Agent 提交结果', 'execution'],
+    collaboration_fallback: [`切换至${SERIAL_FALLBACK_LABEL}`, 'planning'],
+    collaboration_stopped: [SERIAL_FALLBACK_STOPPED_LABEL, 'interruption'],
     completion_gate: ['核对候选完成条件', 'review'], project_revision_recovery: ['复核项目版本保存结果', 'publication'],
     task_interrupted: ['子任务中断', 'interruption'], interrupted_recovery: ['恢复中断记录，未重放请求', 'interruption'],
     integrity_failure: ['候选完整性未确认', 'interruption'], posthoc_review: ['事后核查', 'posthoc'],
@@ -73,7 +75,7 @@ function describe(event: Event): { label: string; category: string } {
     budget_finalized: ['收尾检查完成', 'budget'],
     terminal: ['运行结束', 'lifecycle'], snapshot: ['保存快照', 'snapshot'], error: ['记录错误', 'error'],
   }
-  const [label, category] = labels[event.type] ?? [event.message || event.type, 'event']
+  const [label, category] = labels[event.type] ?? [executionEventMessage(event) || event.type, 'event']
   if (event.type === 'plan_revision' && strings(data.task_ids).length) return { label: '撤销待执行任务', category: 'cancellation' }
   return { label, category }
 }
@@ -85,7 +87,7 @@ function limitedReplay(run: Run, reason: string) {
 }
 
 export function buildReplay(run: Run): { frames: ReplayFrame[]; limited: boolean; reason?: string } {
-  if (run.engine !== 'model-directed-v1' || !run.events?.length) return limitedReplay(run, '这份旧记录缺少动态编排事件，只能查看最终记录，不能完整回放。')
+  if (run.engine !== 'model-directed-v1' || !run.events?.length) return limitedReplay(run, '这份旧记录只能查看最终状态。完整回放需要逐条执行事件。')
   const keyed = new Map<string, Event>()
   for (const event of run.events) {
     const id = String(event.id)
@@ -98,7 +100,8 @@ export function buildReplay(run: Run): { frames: ReplayFrame[]; limited: boolean
   const events = [...keyed.values()].sort((a, b) => Number(a.id) - Number(b.id))
   const startsWithAdmission = events[0]?.type === 'admission_acquired'
   if (events[startsWithAdmission ? 1 : 0]?.type !== 'created') return limitedReplay(run, '记录缺少运行起点，只能查看最终记录，不能完整回放。')
-  if (terminalStates.has(run.status) && !events.some(event => event.type === 'terminal' || event.type === 'interrupted_recovery')) {
+  if (terminalStates.has(run.status) && !events.some(event => event.type === 'terminal' || event.type === 'interrupted_recovery'
+    || run.status === 'needs_human' && event.type === 'collaboration_stopped')) {
     return limitedReplay(run, '记录缺少运行终态事件，只能查看最终记录。')
   }
   const established = new Set<string>()
@@ -163,7 +166,7 @@ export function projectFrame(run: Run, frames: ReplayFrame[], cursor: number): G
     snapshot.visibleEvents.push(event); snapshot.eventCount++; snapshot.currentFrame = frame
     const main = ensure('main', 'controller', '主 Agent')
     mark(main, event)
-    if (event.type === 'created') { main.status = 'pending'; main.details.requirement = run.requirement; snapshot.status = 'queued'; snapshot.summary = event.message }
+    if (event.type === 'created') { main.status = 'pending'; main.details.requirement = run.requirement; snapshot.status = 'queued'; snapshot.summary = frame.label }
     if (['intake_started', 'model_request', 'controller_decision', 'dispatch'].includes(event.type)) {
       if (!terminalStates.has(snapshot.status)) snapshot.status = 'running'
       if (!terminalStates.has(main.status)) main.status = 'running'
@@ -177,6 +180,16 @@ export function projectFrame(run: Run, frames: ReplayFrame[], cursor: number): G
       lastDecision = { ...data, eventId: String(event.id) }
       main.details.decision = copy(lastDecision); main.summary = string(data.summary)
       snapshot.summary = main.summary || event.message
+    }
+    if (event.type === 'collaboration_fallback') {
+      main.details.collaborationFallback = data
+      main.summary = frame.label
+      snapshot.summary = frame.label
+    }
+    if (event.type === 'collaboration_stopped') {
+      main.details.collaborationStopped = data
+      main.status = snapshot.status = 'needs_human'
+      main.summary = snapshot.summary = event.message || frame.label
     }
     if (event.type === 'decision_rejected') {
       const decision = object(data.decision)
@@ -241,7 +254,7 @@ export function projectFrame(run: Run, frames: ReplayFrame[], cursor: number): G
     if (event.type === 'dispatch' || event.type === 'schedule_decision') {
       const decisions = list(data.decisions).map(object).filter(item => string(item.task_id))
       if (decisions.length) {
-        const schedule = { wave: data.wave, strategyVersion: data.strategy_version, tokenScope: data.token_load_scope }
+        const schedule = { dispatchIndex: data.dispatch_index ?? data.wave, strategyVersion: data.strategy_version, tokenScope: data.token_load_scope }
         main.details.scheduling = { ...schedule, decisions }
         for (const decision of decisions) {
           const node = nodes.get(taskKey(string(decision.task_id)))
@@ -335,7 +348,7 @@ export function projectFrame(run: Run, frames: ReplayFrame[], cursor: number): G
     }
     if (event.type === 'terminal') {
       if (Object.keys(object(data.publication)).length) main.details.publication = data.publication
-      snapshot.status = string(data.status) || 'unknown'; snapshot.summary = string(data.summary) || event.message
+      snapshot.status = string(data.status) || 'unknown'; snapshot.summary = string(data.summary) || executionEventMessage(event)
       main.status = snapshot.status; main.summary = snapshot.summary
       for (const node of nodes.values()) if (node.id !== 'main' && ['running', 'preparing', 'requested'].includes(node.status)) {
         node.status = 'interrupted'; node.summary = '运行已结束，此节点未获完成确认'

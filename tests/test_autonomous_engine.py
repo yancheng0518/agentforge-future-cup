@@ -1,8 +1,6 @@
 """In-memory unit simulations only: these results are NOT model/Docker evidence."""
 import asyncio
 from copy import deepcopy
-import hashlib
-import json
 from pathlib import Path
 import sys
 
@@ -10,7 +8,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from agentforge.autonomous import AutonomousEngine, DecisionRejected
-from agentforge.autonomous_sandbox import SandboxIntegrityError
+from agentforge.autonomous_model import canonical_sha256
+from agentforge.autonomous_sandbox import SandboxIntegrityError, _changed_file_digests
 from agentforge.runtime import RuntimeErrorSafe
 from agentforge.storage import Store
 
@@ -39,8 +38,10 @@ class FakeRuntime:
 
 class FakeSandbox:
     """Stores strings only; never imports a candidate or launches Docker."""
-    def __init__(self, verification_statuses=None):
+    def __init__(self, verification_statuses=None, *, store=None):
+        self.store = store
         self.files = {}
+        self.snapshots = {}
         self.verification_statuses = list(verification_statuses or ["passed"])
         self.test_calls = 0
         self.applied = []
@@ -53,7 +54,20 @@ class FakeSandbox:
         self.files[run_id] = deepcopy(bundle["files"])
 
     async def read(self, run_id):
+        snapshot = self.store.run(run_id).get("candidate_snapshot_sha256") if self.store else None
+        if snapshot is not None:
+            return deepcopy(self.snapshots[snapshot])
         return deepcopy(self.files[run_id])
+
+    async def stage_candidate(self, run_id, files, allowed_paths):
+        if not set(files) <= set(allowed_paths):
+            raise ValueError("unit simulated unauthorized write")
+        before = await self.read(run_id)
+        after = {**before, **files}
+        identity = canonical_sha256(after)
+        self.snapshots[identity] = after
+        return {"before_sha256": canonical_sha256(before), "candidate_sha256": identity,
+                "changed_files": _changed_file_digests(before, after, files)}
 
     async def apply(self, run_id, files, allowed_paths):
         if not set(files) <= set(allowed_paths):
@@ -63,7 +77,7 @@ class FakeSandbox:
         return {"simulation": True, "candidate_sha256": await self.fingerprint(run_id)}
 
     async def fingerprint(self, run_id):
-        return hashlib.sha256(json.dumps(self.files[run_id], sort_keys=True).encode()).hexdigest()
+        return canonical_sha256(await self.read(run_id))
 
     async def test(self, run_id):
         index = min(self.test_calls, len(self.verification_statuses) - 1)
@@ -113,8 +127,8 @@ class FakeModel:
 
 
 def make_engine(tmp_path, decisions, outputs=None, statuses=None, budget=None):
-    model, sandbox = FakeModel(decisions, outputs), FakeSandbox(statuses)
     store = Store(tmp_path / "simulation.sqlite3")
+    model, sandbox = FakeModel(decisions, outputs), FakeSandbox(statuses, store=store)
     engine = AutonomousEngine(store, FakeRuntime(), model=model, sandbox=sandbox)
     run = engine.create_run(BUNDLE, budget)
     return engine, run, model, sandbox
@@ -140,8 +154,12 @@ def test_arbitrary_decompositions_not_fixed_roles_or_catalog(tmp_path, assigned)
     assert sandbox.test_calls == 1
 
 
-def test_dependencies_and_disjoint_parallel_wave(tmp_path):
-    assigned = [task("parse", ["alpha.py"]), task("integrate", ["alpha.py"], ["parse"]), task("lookup", ["beta.py"])]
+def test_dependencies_and_disjoint_parallel_work(tmp_path):
+    assigned = [
+        {**task("parse", ["alpha.py"]), "read_paths": []},
+        {**task("integrate", ["alpha.py"], ["parse", "lookup"]), "read_paths": ["beta.py"]},
+        {**task("lookup", ["beta.py"]), "read_paths": []},
+    ]
     outputs = {"parse": {"summary": "parser", "files": {"alpha.py": "parsed"}},
                "lookup": {"summary": "lookup", "files": {"beta.py": "lookup"}},
                "integrate": {"summary": "integration", "files": {"alpha.py": "integrated"}}}
@@ -237,7 +255,7 @@ def test_finish_refuses_stale_verification(tmp_path):
 
 def test_finish_requires_verification_and_completed_pending_tasks(tmp_path):
     engine, run, _, _ = make_engine(tmp_path, [action("finish"), action("dispatch", tasks=[task("first"), task("later", deps=["first"])]),
-        action("verify"), action("finish"), action("stop")])
+        action("verify"), action("finish"), action("stop")], {"first": RuntimeErrorSafe("unit failure")})
     final = finish_run(engine, run)
     assert final["status"] == "needs_human"
     rejections = [e["message"] for e in engine.store.events(run["id"]) if e["type"] == "decision_rejected"]
@@ -339,7 +357,7 @@ def test_fatal_candidate_rollback_stops_before_next_controller(tmp_path):
         {"unsafe_commit": {"summary": "simulated proposal", "files": {"alpha.py": "candidate"}}})
     async def failed_rollback(*args):
         raise SandboxIntegrityError("unit simulated write failed and rollback failed")
-    sandbox.apply = failed_rollback
+    sandbox.stage_candidate = failed_rollback
     final = finish_run(engine, run)
     assert final["status"] == "failed"
     assert "rollback failed" in final["summary"]
@@ -354,15 +372,15 @@ def test_fatal_second_commit_retains_already_completed_task(tmp_path):
                "broken_commit": {"summary": "failed second commit", "files": {"beta.py": "second"}}}
     engine, run, _, sandbox = make_engine(tmp_path, [
         action("dispatch", tasks=[task("completed", ["alpha.py"]), task("broken_commit", ["beta.py"])]), action("stop")], outputs)
-    original_apply = sandbox.apply
+    original_stage = sandbox.stage_candidate
     async def second_rollback_failed(run_id, files, allowed_paths):
         if "beta.py" in files:
             raise SandboxIntegrityError("unit simulated second rollback failed")
-        return await original_apply(run_id, files, allowed_paths)
-    sandbox.apply = second_rollback_failed
+        return await original_stage(run_id, files, allowed_paths)
+    sandbox.stage_candidate = second_rollback_failed
     final = finish_run(engine, run)
     assert final["status"] == "failed"
     assert final["task_graph"][0]["status"] == "succeeded"
     assert final["task_graph"][0]["result"]["summary"] == "successful first result"
     assert final["task_graph"][1]["status"] == "failed"
-    assert "rollback failed" in final["task_graph"][1]["error"]
+    assert "rollback failed" in final["summary"]
