@@ -136,5 +136,21 @@ $env:AGENTFORGE_DATA_DIR = 'D:\未来杯\重构工作区\AgentForge\.agentforge\
 
 ### 当前签字边界
 
-- 最终全部新工作区测试正在独立复验，输入源码/测试哈希已先保存为 `final-local-input-hashes.json`，最终结果待追加。
-- 浏览器端到端、视觉签字、新版材料和解压评委入口尚不由本记录宣称完成。真实模型四工程的最终维护者验收也尚未签字。
+- 首次全部新工作区独立复验为 `58 passed in 66.81s`，日志 `final-local-pytest.txt`，输入源码/测试哈希为 `final-local-input-hashes.json`。后续新增完整 `_drive`、空目录/Git 干净工作树及格式重试反例后，64 项终验为 `64 passed in 73.94s`，退出码 0，无失败/跳过。最终源码候选为 `7cab4fe`（`feat: add isolated local workspace development workflow`），业务源码/测试无未提交修改，输入哈希为 `final-local-v2-input-hashes.json`，日志/JUnit 为 `final-local-v2-pytest.txt` / `final-local-v2-junit.xml`。
+- 总负责人完成的全平台兼容回归为 1078 passed、291 subtests passed（778.62s），日志 `.agentforge/local-refactor-dev/full-pytest.txt`。该批启动早于最后格式重试实现，后者由独立 local 终验覆盖；不以该旧采集版本替代最终新链路验收。
+- 架构岗位已独立复核测试夹具并批准使用。审查发现“大正文在候选冻结后才加进源”导致 C05 证明不足，已改为冻结前创建并断言候选正文存在；另将线程等待加自身 3 秒超时。修订后对应片段/停止/取消及格式用例 6 passed，证据 `format-retry-first.txt`。原证明缺口与修订均留档，不将修订前检查算为强证明。
+- 后续完整 scripted `_drive` 反例实际经过两个子 Agent 按需读取、带哈希局部编辑、回执、真实 Python 断言命令、diff、独立只读 reviewer，最终 needs_review；原目录字节不变，名额与任务占位归零。模型 `_post` 全为明确替身，证据 `drive-first-pytest.txt`，不计官方模型结果。
+- 浏览器端到端与视觉验收由独立 UX 岗位另行签字；新版材料和解压评委入口尚不由本记录宣称完成。
+
+## 官方批次 b 的独立候选验收
+
+本节的“原目录”仅指 QA 预注册工程的独立 clone，不是受保护的 `D:\未来杯` 原 AgentForge 项目。QA 不发送模型请求、不自行应用，只用真实 API 读取候选并运行维护者断言。
+
+- Python 症状修复：run `67496cebe69c4e94ba0754d5121b4561`，指纹 `8c37fab907597f2e9ae77a0dec7638894961c8dc84d4297d87cac4597fb1b74d`。v3 私有断言和既有回归均通过；审查原始 Python 代码确认数量乘法、正整数及 bool 拒绝，运费 API 保留。应用前 source clone 与预注册基线一致；总负责人实际 apply 后，QA 在真实 source clone 再次执行私有断言及回归通过。
+- Node 新功能：run `759ffc6a15b346cebdd842e7c59b1710`，指纹 `487868d319eca7aa693520da218a3c2606da572c83c18edef15bf4eaacb0660d`。私有断言及真实 `node --test` 均通过，代码确认先按名称前缀筛选再分页、原数组不变。总负责人实际 apply 后，真实 source clone 私有断言与回归再次通过。
+- Python 跨文件功能：run `6fa2703b3dac45eca6a6a0b0cdfb50b8`，指纹 `990f4753f0e67501b231df4b526b4a169801bc739d686327b6eeb1223c0340ac`。私有函数/CLI 断言及实际 unittest 回归通过，source clone 应用后再验通过。精度限制：实现容许约 1e-9 K 的微小负浮点误差并钳为零；冻结断言验证普通的绝对零度以下输入，没有建立极小精度的严格语义保证。
+- Node 大目录故障修复：run `147ae264889b4e94b9f1c46875a92b77`，指纹 `762cfa53a7f93558c39be925e1c70b5b1d47cc24862df1142728b18f984057f2`。私有断言与真实 Node 回归均通过；实际基线 47 文件、305559 字节，所有 28 次模型记录的最大上下文 18706 字节，没有完整 7200 字符 padding 正文；42 个无关 padding 文件哈希保持一致。仅两个实现文件及一个新增测试发生变化。source clone 应用后复验尚待追加。
+
+每项通过前独立检查：私有 suite SHA 与 v3 预注册一致；原 baseline manifest 一致；候选文件独立重算指纹与 diff、已通过命令、review 一致；所有模型用量已知；记录的所有模型 sources 不含私有 suite 路径或完整源码；执行前后候选指纹及源目录预期字节不变。通过记录分别保存于 `.agentforge/local-refactor-live/batch-20261201-b/<case>/independent-acceptance.json`；应用后复验保存 `post-apply-independent-acceptance.json`。
+
+本批包含宿主实现失败及已知用量的模型格式失败/恢复，不能表述为四项首轮无故障成功。Python 派发后的 list 结果触发宿主 `.get` 错误已保留并修复，后续恢复保留成功任务；Node 非 JSON 尾标记失败已保留，格式重试独立记录，不归作代码测试失败。早期批次 a 的停止与失败也保留，不能计入通过。

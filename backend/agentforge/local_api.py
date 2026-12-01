@@ -117,6 +117,10 @@ def mount_local_workspaces(app, root, data_dir):
     async def git(workspace_id: str):
         return call(store.git_status, workspace_id)
 
+    @router.get('/api/local-workspaces/{workspace_id}/git-diff')
+    async def git_diff(workspace_id: str, path: str, offset: int = 0, limit: int = 12000):
+        return call(store.git_diff, workspace_id, path=path, cursor=offset, limit=limit)
+
     @router.get('/api/local-workspaces/{workspace_id}/runs')
     async def runs(workspace_id: str):
         return call(store.list_runs, workspace_id)

@@ -27,9 +27,15 @@ Use at least two useful tasks when implementation and tests touch different file
 choose the task titles and scopes dynamically. Do not do every edit yourself.
 Specify exact read_paths/write_paths and dependencies. Inspect
 worker results, revise the plan when needed, and run real Python/Node regression tests.
+The task_graph is persisted across stops/restarts. Do not resend succeeded work.
+Explicitly supersede interrupted/failed tasks when replacing them with new tasks;
+inspect the current candidate first because interrupted workers may have made edits.
 Actions (arguments):
 list {path:"",offset:0,limit:100}; search {q:"keyword",path:"",limit:30};
 read {path:"file",start_line:1,start_column:0,limit:120}; git {}; diff {};
+git {} returns original repository status metadata without source bodies.
+git {path:"file",offset:0,limit:12000} reads a page of that original file's Git diff;
+continue using next_cursor. diff {} instead reviews the isolated candidate changes.
 For a truncated long line continue with next_start_line AND next_start_column.
 delegate {tasks:[{id:"unique-id",title:"specific instruction",read_paths:["file"],
  write_paths:["file"],depends_on:[],priority:0}]};
@@ -80,6 +86,12 @@ class LocalWorkspaceEngine:
         sources = [Path(__file__), Path(__file__).with_name('local_workspace.py'),
                    Path(__file__).with_name('local_execution.py'), Path(__file__).with_name('local_api.py')]
         self.implementation_sha256 = hashlib.sha256(b''.join(path.read_bytes() for path in sources)).hexdigest()
+        snapshot = self.store.data_dir / 'implementations' / self.implementation_sha256
+        snapshot.mkdir(parents=True, exist_ok=True)
+        for path in sources:
+            target = snapshot / path.name
+            if not target.exists():
+                target.write_bytes(path.read_bytes())
 
     def recover(self):
         for workspace in self.store.list_workspaces():
@@ -117,7 +129,7 @@ class LocalWorkspaceEngine:
         try:
             run = self.store.get_run(run_id)
             segment = {'id': uuid.uuid4().hex, 'implementation_sha256': self.implementation_sha256,
-                       'prompt_version': 'local-agent@2', 'model': self.runtime.settings['model'],
+                       'prompt_version': 'local-agent@3', 'model': self.runtime.settings['model'],
                        'base_url': self.runtime.settings['base_url'], 'allow_commands': run.get('allow_commands', False)}
             self.store.update_run(run_id, execution_segments=run.get('execution_segments', []) + [segment])
             self.event(run_id, 'execution_segment', '记录本次执行实现与模型配置', data=segment)
@@ -205,6 +217,13 @@ class LocalWorkspaceEngine:
         context = {'requirement': run['requirement'], 'messages': run.get('messages', []),
                    'task': {key: value for key, value in task.items() if key not in ('observations', 'result')} if task else None,
                    'observations': observations}
+        if task is None:
+            context['task_graph'] = [{
+                'id': item['id'], 'title': item.get('title', '')[:400], 'status': item['status'],
+                'read_paths': item.get('read_paths', []), 'write_paths': item.get('write_paths', []),
+                'depends_on': item.get('depends_on', []),
+                'result_summary': str((item.get('result') or {}).get('summary', (item.get('result') or {}).get('error', '')))[:1000]
+            } for item in run.get('tasks', [])]
         # Trim complete oldest observations, never silently truncate a source fragment.
         removed = 0
         while len(json.dumps(context, ensure_ascii=False).encode('utf-8')) > 80000 and len(context['observations']) > 1:
@@ -219,7 +238,7 @@ class LocalWorkspaceEngine:
         record = {'id': identity, 'agent_id': agent_id, 'task_id': task and task['id'],
                   'status': 'sending', 'usage_known': False, 'context_bytes': len(json.dumps(context, ensure_ascii=False).encode('utf-8')),
                   'removed_observations': removed, 'sources': self._redact(context), 'usage': {},
-                  'reserved_tokens': reservation, 'prompt_version': 'local-agent@2', 'retry_of': retry_of}
+                  'reserved_tokens': reservation, 'prompt_version': 'local-agent@3', 'retry_of': retry_of}
         calls.append(record)
         self.store.update_run(run_id, model_calls=calls)
         self.event(run_id, 'model_request', '按需上下文已登记，准备模型调用', agent_id,
@@ -343,7 +362,11 @@ class LocalWorkspaceEngine:
                 start_line=start, end_line=start + min(300, int(args.get('limit', 120))) - 1,
                 start_column=args.get('start_column', 0))
         elif action == 'git' and not task:
-            result = self.store.git_status(run['workspace_id'])
+            if args.get('path'):
+                result = self.store.git_diff(run['workspace_id'], path=args['path'],
+                    cursor=args.get('offset', args.get('cursor', 0)), limit=args.get('limit', 12000))
+            else:
+                result = self.store.git_status(run['workspace_id'])
         elif action == 'diff' and not task:
             result = self.store.diff(run_id)
         elif action == 'edit':
@@ -524,6 +547,7 @@ Reject incomplete requirements, regressions, removed tests, fake test evidence o
             self.scheduler.release_run(run_id)
 
     async def _drive(self, run_id):
+        observations = None
         try:
             self.store.update_run(run_id, status='running', summary='主 Agent 按需分析本地候选')
             run = self._check(run_id)
@@ -603,7 +627,8 @@ Reject incomplete requirements, regressions, removed tests, fake test evidence o
         except LocalPaused as exc:
             run = self.store.get_run(run_id)
             status = 'blocked' if run.get('unknown_settlement') else 'stopped' if run.get('stop_requested') else 'waiting_permission' if run['status'] == 'waiting_permission' else 'blocked'
-            self.store.update_run(run_id, status=status, summary=str(exc))
+            self.store.update_run(run_id, status=status, summary=str(exc),
+                                  **({'observations': observations} if observations is not None else {}))
             self.event(run_id, 'paused', str(exc))
         except Exception as exc:
             self.store.update_run(run_id, status='blocked' if self.store.get_run(run_id).get('unknown_settlement') else 'failed', summary=str(exc))

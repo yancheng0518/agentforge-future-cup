@@ -470,44 +470,75 @@ class LocalWorkspaceStore:
         return {"matches": matches, "truncated": found_more, "next_cursor": cursor + limit if found_more else None,
                 "skipped": skipped, "executed_code": False}
 
-    def git_status(self, workspace_id):
+    def git_status(self, workspace_id, include_diff=False):
+        """Bounded metadata only; project source requires a named git_diff page."""
+        if include_diff is not False:
+            raise WorkspaceError("diff_requires_path", "请使用 git_diff 指定单个文件和分页范围。")
         workspace = self.get_workspace(workspace_id)
         root = self._root(workspace)
         if not self._git_root(root):
-            return {"kind": "directory", "status": "", "head": None, "diff": "", "truncated": False}
-        result = {"kind": "git", "truncated": False}
-        prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root)]
-        try:
-            names = subprocess.run([*prefix, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z"],
-                                   capture_output=True, timeout=10, encoding="utf-8", errors="replace")
-            if names.returncode:
-                raise WorkspaceError("git_failed", "Git 文件变化查询失败。", 409)
-            allowed = [path for path in names.stdout.split("\x00") if path and not self._excluded(path, workspace)]
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise WorkspaceError("git_unavailable", "Git 查询失败：" + type(exc).__name__, 409) from None
-        selected, argument_bytes = [], 0
-        for path in allowed:
-            argument_bytes += len(path.encode("utf-8")) + 1
-            if len(selected) >= 200 or argument_bytes > 12000:
-                result["truncated"] = True
-                break
-            selected.append(path)
-        queries = [("status", ["status", "--porcelain=v1", "--untracked-files=all"]), ("head", ["rev-parse", "HEAD"])]
-        if selected:
-            queries.append(("diff", ["diff", "--no-ext-diff", "--no-textconv", "--", *selected]))
-        else:
-            result["diff"] = ""
-        for key, argv in queries:
+            return {"kind": "directory", "status": "", "head": None, "diff": "", "truncated": False,
+                    "source": "original_git", "metadata_only": True}
+        result = {"kind": "git", "truncated": False, "diff": "", "source": "original_git", "metadata_only": True}
+        prefix = ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-C", str(root)]
+        for key, argv in (("status", ["status", "--porcelain=v1", "--untracked-files=all"]),
+                          ("head", ["rev-parse", "--verify", "HEAD"])):
             try:
                 value = subprocess.run([*prefix, *argv], capture_output=True,
                                        timeout=10, encoding="utf-8", errors="replace")
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise WorkspaceError("git_unavailable", "Git 查询失败：" + type(exc).__name__, 409) from None
-            result[key] = value.stdout[:200000].strip()
-            result["truncated"] |= len(value.stdout) > 200000
             if value.returncode and key != "head":
                 raise WorkspaceError("git_failed", "Git 查询失败。", 409, {"command": argv, "exit_code": value.returncode})
+            if key == "head":
+                result["head"] = value.stdout.strip() if value.returncode == 0 else None
+            else:
+                encoded = value.stdout.encode("utf-8")
+                result["status"] = encoded[:MAX_READ_RESPONSE_BYTES].decode("utf-8", errors="ignore").rstrip()
+                result["truncated"] = len(encoded) > MAX_READ_RESPONSE_BYTES
+                result["status_bytes_total"] = len(encoded)
         return result
+
+    def git_diff(self, workspace_id, path, cursor=0, limit=12000):
+        """Original Git HEAD-to-worktree diff for exactly one literal path.
+
+        Cursor/limit count Unicode characters. A page is additionally capped at
+        16000 UTF-8 bytes and next_cursor uses the actual returned character count.
+        """
+        workspace = self.get_workspace(workspace_id)
+        root = self._root(workspace)
+        path = _relative(path)
+        if self._excluded(path, workspace):
+            raise WorkspaceError("excluded_path", "不能读取排除文件的 Git 差异。", 409)
+        target = _safe(root, path)
+        if target.exists() and not target.is_file():
+            raise WorkspaceError("not_file", "Git 差异需要单个文件路径。")
+        cursor, limit = self._page(cursor, limit, MAX_READ_RESPONSE_BYTES)
+        if not self._git_root(root):
+            raise WorkspaceError("not_git", "该工作区不是 Git 项目。", 409)
+        prefix = ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-C", str(root)]
+        try:
+            head = subprocess.run([*prefix, "rev-parse", "--verify", "HEAD"], capture_output=True,
+                                  timeout=10, encoding="utf-8", errors="replace")
+            base = "HEAD" if head.returncode == 0 else "index"
+            arguments = [*prefix, "diff", "--no-ext-diff", "--no-textconv"]
+            if base == "HEAD":
+                arguments.append("HEAD")
+            value = subprocess.run([*arguments, "--", path], capture_output=True,
+                                   timeout=15, encoding="utf-8", errors="replace")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise WorkspaceError("git_unavailable", "Git 差异查询失败：" + type(exc).__name__, 409) from None
+        if value.returncode:
+            raise WorkspaceError("git_failed", "Git 差异查询失败。", 409, {"exit_code": value.returncode})
+        text = value.stdout
+        fragment = text[cursor:cursor + limit].encode("utf-8")[:MAX_READ_RESPONSE_BYTES].decode("utf-8", errors="ignore")
+        end = cursor + len(fragment)
+        return {"kind": "git", "source": "original_git", "path": path, "base": base,
+                "diff": fragment, "start_cursor": cursor, "end_cursor": end,
+                "next_cursor": end if end < len(text) else None, "truncated": end < len(text),
+                "total_characters": len(text), "diff_sha256": _hash(text.encode("utf-8")),
+                "head": head.stdout.strip() if head.returncode == 0 else None,
+                "encoding": "utf-8", "decoding_policy": "replace"}
 
     def _manifest(self, workspace, root):
         paths, skipped = self._walk(workspace, root)

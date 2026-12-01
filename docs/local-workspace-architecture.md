@@ -83,7 +83,7 @@
 
 ## 命令与证据
 
-一期实际采用用户显式 `allow_commands` 或单次 `confirmed` 的宿主候选执行：argv 数组、候选 cwd、过滤后不继承模型凭证的环境、1–300 秒超时、64000 字节输出上限，不拼接 shell 字符串。入口只接受 Python、Node、npm，依赖不自动从原目录复制，缺失依赖或失败必须真实报告。这是本地可信工程开发工具，不是恶意项目沙箱。Windows Job 的 kill-on-close 和 Unix 进程组负责所属子进程，输出排空另有 3 秒上限。旧 Docker 运行路径原样保留；本轮没有启动或重建原 WSL。
+一期实际采用用户显式 `allow_commands` 或单次 `confirmed` 的宿主候选执行：argv 数组、候选 cwd、过滤后不继承模型凭证的环境、1–300 秒超时、64000 字节输出上限，不拼接 shell 字符串。入口只接受 Python、Node、npm，依赖不自动从原目录复制，缺失依赖或失败必须真实报告。这是本地可信工程开发工具，不是恶意项目沙箱。Windows Job 的 kill-on-close 和 Unix 进程组负责所属子进程，输出排空另有 3 秒上限。旧 Docker 运行路径原样保留。隔离复核后来发现旧健康探针沿副本 wsl backend 曾观察到原发行版由 Stopped 变 Running，故不能声称本轮全程未改变其状态；专用 launcher 已显式改 native，不主动停止/重建/注销原发行版或挂载热拷贝，后续另次只读观察显示 Stopped。详见阶段准入文件的 A 阶段例外。
 
 命令回执含 `command_id/task_id/argv/cwd/environment_summary/executor/image_id?/candidate_before/candidate_after/started_at/ended_at/exit_code/timed_out/output_truncated/stdout/stderr/cleanup_state/status`。测试通过条件至少包含正常结束、exit 0、候选稳定、输出/进程结算完整；单次程序运行成功不等于测试通过。测试可能写文件，命令结束必须重新算候选，不能把运行前哈希贴到运行后代码。
 

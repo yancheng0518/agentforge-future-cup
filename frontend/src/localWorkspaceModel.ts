@@ -32,6 +32,15 @@ export const localObject = (value: unknown): Record<string, unknown> => value !=
 export const localArray = <T,>(value: unknown, key?: string): T[] => Array.isArray(value) ? value as T[] : key && Array.isArray(localObject(value)[key]) ? localObject(value)[key] as T[] : []
 export const localPrint = (value: unknown): string => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value, null, 2)
 export const localActive = (status: string) => ['queued', 'running', 'stopping'].includes(status)
+export function localCommandOutcome(receipt: Record<string, unknown>): string {
+  const exit = receipt.exit_code ?? receipt.returncode
+  if (receipt.status === 'timed_out') return '命令超时，未验证通过'
+  if (receipt.status === 'interrupted') return '命令中断，未验证通过'
+  if (receipt.status === 'running') return '命令执行中'
+  if (receipt.status === 'failed') return `命令失败${exit != null ? `，退出码 ${String(exit)}` : ''}`
+  if (receipt.status === 'passed' && exit === 0) return receipt.verification_eligible === false ? '命令已退出，候选已改变，需重新验证' : '命令正常退出'
+  return exit != null ? `退出码 ${String(exit)}，验收状态未确认` : '退出状态未记录'
+}
 export const localDate = (value?: string) => value && Number.isFinite(new Date(value).getTime()) ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '时间未记录'
 export function localRunValue(value: unknown): LocalRun {
   const result = localObject(value), run = localObject(result.run)

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { api, ApiError, post } from './api'
-import { localActive, localArray, localDate, localEventNames, localFileContent, localObject, localPrint, localRunValue, localStatus, parseLocalCommand } from './localWorkspaceModel'
+import { localActive, localArray, localCommandOutcome, localDate, localEventNames, localFileContent, localObject, localPrint, localRunValue, localStatus, parseLocalCommand } from './localWorkspaceModel'
 import type { LocalDiff, LocalEntry, LocalEvent, LocalFile, LocalMatch, LocalPage, LocalRun, LocalTask, LocalWorkspaceRecord } from './localWorkspaceModel'
 import './local-workspace.css'
 
@@ -69,6 +69,13 @@ function WorkspaceSession({ workspaceId, onBack, canDevelop, modelReason }: { wo
   const [git, setGit] = useState<unknown>(null), [gitError, setGitError] = useState('')
   const intent = useRef({ requirement: '', allowCommands: false, key: key() }), submitGuard = useRef(false)
   const base = `/local-workspaces/${encodeURIComponent(workspaceId)}`
+  useEffect(() => {
+    let current = true
+    void api<LocalWorkspaceRecord>(base).then(value => {
+      if (current && value.available !== false && (value.root || value.path)) return post<LocalWorkspaceRecord>('/local-workspaces', { path: value.root || value.path })
+    }).catch(() => { /* Browsing below reports its own actionable error. */ })
+    return () => { current = false }
+  }, [base])
   useEffect(() => { const changed = () => setRunId(new URLSearchParams(window.location.hash.slice(1)).get('local_run') || ''); window.addEventListener('hashchange', changed); return () => window.removeEventListener('hashchange', changed) }, [])
   const loadRuns = useCallback(async () => { const value = await api<unknown>(`${base}/runs`); setRuns(localArray<LocalRun>(value, 'runs')) }, [base])
   useEffect(() => {
@@ -172,7 +179,7 @@ function RunSession({ workspaceId, runId, allowCommands, onUpdated }: { workspac
     <ErrorNotice message={error} retry={() => setRefresh(value => value + 1)} />{notice && <p className="lw-notice" role="status">{notice}</p>}
     {!run ? !error && <p className="lw-help" role="status">正在读取工单…</p> : <>
       <header className="lw-run-heading"><div><h2>{localStatus[run.status] || run.status}</h2><p>{run.summary || run.error || '查看下方已记录的动作与结果。'}</p></div><button className="text-button" disabled={!!busy} onClick={() => setRefresh(value => value + 1)}>刷新记录</button></header><p className="lw-run-id">工单 {run.id} · {localDate(run.updated_at || run.created_at)}</p><details className="lw-request"><summary>本次需求</summary><p>{run.requirement}</p>{run.candidate_path && <p className="lw-directory">候选目录：{run.candidate_path}</p>}</details>
-      <div className="lw-run-actions">{active && <button className="secondary-button" disabled={!!busy} onClick={() => void action('stop')}>{busy === 'stop' ? '正在请求停止…' : '停止任务'}</button>}{['stopped', 'interrupted', 'blocked', 'failed', 'waiting_permission', 'needs_review'].includes(run.status) && <button className="secondary-button" disabled={!!busy || run.unknown_settlement === true} onClick={() => void action('resume', { allow_commands: allowCommands })}>{busy === 'resume' ? '正在继续…' : allowCommands ? '继续并允许候选命令' : '继续任务'}</button>}<button className="text-button" onClick={() => { const blob = new Blob([JSON.stringify(run, null, 2)], { type: 'application/json' }), url = URL.createObjectURL(blob), link = document.createElement('a'); link.href = url; link.download = `local-run-${run.id}.json`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000) }}>导出当前记录</button></div>
+      <div className="lw-run-actions">{active && <button className="secondary-button" disabled={!!busy} onClick={() => void action('stop')}>{busy === 'stop' ? '正在请求停止…' : '停止任务'}</button>}{['stopped', 'interrupted', 'blocked', 'failed', 'waiting_permission', 'needs_review'].includes(run.status) && <button className="secondary-button" disabled={!!busy || run.unknown_settlement === true} onClick={() => void action('resume', { allow_commands: allowCommands || run.allow_commands === true })}>{busy === 'resume' ? '正在继续…' : allowCommands ? '继续并允许候选命令' : '继续任务'}</button>}<button className="text-button" onClick={() => { const blob = new Blob([JSON.stringify(run, null, 2)], { type: 'application/json' }), url = URL.createObjectURL(blob), link = document.createElement('a'); link.href = url; link.download = `local-run-${run.id}.json`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000) }}>导出当前记录</button></div>
       {run.unknown_settlement === true && <div className="lw-warning">在途模型结果或用量尚未确认，候选已保留。为避免重复请求，当前工单暂停恢复。</div>}{run.status === 'waiting_permission' && <div className="lw-warning"><p>Agent 请求运行候选命令，正在等待许可。</p>{Object.keys(pendingCommand).length > 0 && <pre className="lw-output">{localPrint(pendingCommand)}</pre>}<p>可勾选上方的候选命令许可后继续，或在下方输入并确认单条命令。</p></div>}
       <form className="lw-message" onSubmit={event => { event.preventDefault(); if (message.trim()) { if (messageIntent.current.message !== message.trim()) messageIntent.current = { message: message.trim(), key: key() }; void action('messages', { message: message.trim(), message_id: messageIntent.current.key }) } }}><label>补充或调整需求<textarea value={message} onChange={event => setMessage(event.target.value)} rows={2} maxLength={8000} placeholder="补充信息会记录在当前工单中。" /></label><button className="secondary-button" disabled={!!busy || !message.trim() || run.status === 'applied'}>{busy === 'messages' ? '正在记录…' : '发送补充'}</button></form>
       <section className="lw-collaboration"><div className="lw-section-heading"><h3>协作与回执</h3><button className="text-button" onClick={() => setShowGraph(value => !value)} disabled={!tasks.length} aria-expanded={showGraph}>{showGraph ? '收起协作图' : '查看协作图'}</button></div>{showGraph && <TaskGraph tasks={tasks} events={events} selected={selectedTask} onSelect={setSelectedTask} />}{tasks.length ? <div className="lw-task-grid">{tasks.map((task: LocalTask) => <article key={task.id} className={`lw-task lw-task-${task.status || 'unknown'}`}><div><strong>{task.title || task.name || task.id}</strong><span>{localStatus[task.status || ''] || task.status || '状态未记录'}</span></div><small>{taskAgent(task, events)} · {task.id}</small>{task.depends_on?.length ? <p>依赖：{task.depends_on.join('、')}</p> : null}{task.waiting_reason && <p className="lw-warning">{task.waiting_reason}</p>}{(task.summary || task.instruction) && <p>{task.summary || task.instruction}</p>}<details><summary>任务范围和实际回执</summary><pre className="lw-output">{localPrint(task)}</pre></details></article>)}</div> : <p className="lw-help">尚无已记录的子任务。主 Agent 的动作显示在事件记录中。</p>}</section>
@@ -186,8 +193,7 @@ function RunSession({ workspaceId, runId, allowCommands, onUpdated }: { workspac
 }
 
 function CommandReceipt({ receipt }: { receipt: Record<string, unknown> }) {
-  const exit = receipt.exit_code ?? receipt.returncode, status = receipt.status
-  return <article className="lw-command-receipt"><strong>{exit === 0 ? '命令正常退出' : exit != null ? `命令失败，退出码 ${String(exit)}` : status ? String(status) : '退出状态未记录'}</strong><code>{Array.isArray(receipt.argv) ? receipt.argv.map(localPrint).join(' ') : localPrint(receipt.command)}</code>{receipt.cwd != null && <small>执行目录：{String(receipt.cwd)}</small>}<pre className="lw-output">{[receipt.output, receipt.stdout, receipt.stderr, receipt.error].filter(Boolean).map(localPrint).join('\n') || '没有已记录的文本输出。'}</pre><details><summary>完整命令回执</summary><pre className="lw-output">{localPrint(receipt)}</pre></details></article>
+  return <article className="lw-command-receipt"><strong>{localCommandOutcome(receipt)}</strong><code>{Array.isArray(receipt.argv) ? receipt.argv.map(localPrint).join(' ') : localPrint(receipt.command)}</code>{receipt.cwd != null && <small>执行目录：{String(receipt.cwd)}</small>}<pre className="lw-output">{[receipt.output, receipt.stdout, receipt.stderr, receipt.error].filter(Boolean).map(localPrint).join('\n') || '没有已记录的文本输出。'}</pre><details><summary>完整命令回执</summary><pre className="lw-output">{localPrint(receipt)}</pre></details></article>
 }
 
 function TaskGraph({ tasks, events, selected, onSelect }: { tasks: LocalTask[]; events: LocalEvent[]; selected: string; onSelect: (id: string) => void }) {

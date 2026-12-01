@@ -411,3 +411,20 @@ def test_clean_git_workspace_application_does_not_commit_or_change_head(tmp_path
     assert apply(store, run["id"], fingerprint)["status"] == "applied"
     assert git("rev-parse", "HEAD") == head
     assert b"main.py" in git("status", "--porcelain")
+
+
+def test_recent_workspace_order_changes_only_after_explicit_open_not_polling(tmp_path):
+    store, source = make_store(tmp_path)
+    other = tmp_path / "other project"
+    other.mkdir()
+    first = store.register(str(source), name="first")
+    second = store.register(str(other), name="second")
+    assert store.list_workspaces()[0]["id"] == second["id"]
+    opened_at = store.get_workspace(first["id"])["last_opened_at"]
+    store.tree(first["id"])
+    store.get_workspace(first["id"])
+    assert store.get_workspace(first["id"])["last_opened_at"] == opened_at
+    assert store.list_workspaces()[0]["id"] == second["id"]
+    reopened = store.register(str(source), name="first")
+    assert reopened["id"] == first["id"]
+    assert store.list_workspaces()[0]["id"] == first["id"]

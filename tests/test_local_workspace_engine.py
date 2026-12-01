@@ -491,3 +491,56 @@ def test_bad_protocol_with_unknown_usage_pauses_without_format_retry(tmp_path):
             engine.resume(run["id"])
         assert engine.admission.active == 0
     asyncio.run(scenario())
+
+
+def test_resume_main_context_includes_saved_task_status_without_worker_bodies(tmp_path):
+    async def scenario():
+        captured = []
+        holder = {}
+
+        def post(payload):
+            captured.append(json.loads(payload["messages"][1]["content"]))
+            holder["store"].update_run(holder["id"], stop_requested=True)
+            return response()
+
+        _, store, run, runtime, engine = environment(tmp_path, post)
+        holder.update(store=store, id=run["id"])
+        saved_observations = [{"action": "read", "result": {"path": "a.py", "content": "# main's prior observation"}}]
+        graph = [
+            {**task("done", writes=("a.py",)), "status": "succeeded", "title": "x" * 600,
+             "result": {"summary": "Completed implementation " + "s" * 1400, "files": {"a.py": "OTHER_WORKER_PRIVATE_BODY"}},
+             "observations": [{"result": {"content": "OTHER_WORKER_PRIVATE_BODY"}}]},
+            {**task("interrupted", writes=("b.py",)), "status": "interrupted",
+             "result": {"error": "stopped before completion"}, "observations": [{"result": {"content": "INTERRUPTED_PRIVATE_BODY"}}]},
+        ]
+        store.update_run(run["id"], status="stopped", stop_requested=True, tasks=graph, observations=saved_observations)
+        engine.resume(run["id"])
+        await asyncio.wait_for(engine.tasks[run["id"]], 6)
+        assert len(captured) == 1 and runtime._post.call_count == 1
+        context = captured[0]
+        assert {item["id"]: item["status"] for item in context["task_graph"]} == {"done": "succeeded", "interrupted": "interrupted"}
+        assert all(len(item["title"]) <= 400 and len(item["result_summary"]) <= 1000 for item in context["task_graph"])
+        assert "OTHER_WORKER_PRIVATE_BODY" not in json.dumps(context)
+        assert "INTERRUPTED_PRIVATE_BODY" not in json.dumps(context)
+        assert context["observations"] == saved_observations
+        assert store.get_run(run["id"])["observations"] == saved_observations
+        assert engine.admission.active == 0
+    asyncio.run(scenario())
+
+
+def test_worker_context_does_not_receive_other_worker_task_graph_or_bodies(tmp_path):
+    async def scenario():
+        _, store, run, runtime, engine = environment(tmp_path)
+        own = {**task("worker-a", writes=("a.py",), reads=("a.py",)),
+               "status": "running", "observations": [{"result": {"content": "OWN_OBSERVATION_FROM_PREVIOUS_LOOP"}}]}
+        other = {**task("worker-b", writes=("b.py",)), "status": "succeeded",
+                 "result": {"summary": "OTHER_WORKER_PRIVATE_BODY"},
+                 "observations": [{"result": {"content": "OTHER_WORKER_PRIVATE_BODY"}}]}
+        store.update_run(run["id"], tasks=[own, other])
+        await engine.request(run["id"], "worker-a", PROMPT, [], own)
+        context = json.loads(runtime._post.call_args.args[0]["messages"][1]["content"])
+        assert context["task"]["id"] == "worker-a"
+        assert "observations" not in context["task"] and "result" not in context["task"]
+        assert "task_graph" not in context
+        assert "OTHER_WORKER_PRIVATE_BODY" not in json.dumps(context)
+    asyncio.run(scenario())
