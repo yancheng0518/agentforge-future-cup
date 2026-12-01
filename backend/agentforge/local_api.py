@@ -40,6 +40,7 @@ class MessageInput(Input):
 
 class ResumeInput(Input):
     allow_commands: StrictBool | None = None
+    max_tokens: int | None = Field(default=None, ge=16000, le=1000000, strict=True)
 
 
 class CommandInput(Input):
@@ -141,7 +142,8 @@ def mount_local_workspaces(app, root, data_dir):
         lease = call(engine.admission.acquire, 'local_workspace')
         try:
             run = call(store.create_run, workspace_id, body.requirement.strip(), body.idempotency_key,
-                       run_id=lease.run_id, allow_commands=body.allow_commands, admission=lease.receipt())
+                       run_id=lease.run_id, allow_commands=body.allow_commands, admission=lease.receipt(),
+                       budget_tokens_limit=240000)
             if run['status'] == 'queued':
                 engine.start(run['id'], lease)
             else:
@@ -192,7 +194,7 @@ def mount_local_workspaces(app, root, data_dir):
     @router.post('/api/local-runs/{run_id}/resume')
     async def resume(run_id: str, body: ResumeInput):
         run_or_404(run_id)
-        call(engine.resume, run_id, body.allow_commands)
+        call(engine.resume, run_id, body.allow_commands, body.max_tokens)
         return detail(run_id)
 
     @router.post('/api/local-runs/{run_id}/commands')

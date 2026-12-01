@@ -544,3 +544,83 @@ def test_worker_context_does_not_receive_other_worker_task_graph_or_bodies(tmp_p
         assert "task_graph" not in context
         assert "OTHER_WORKER_PRIVATE_BODY" not in json.dumps(context)
     asyncio.run(scenario())
+
+
+def test_revise_can_supersede_repaired_failure_without_dispatching_new_tasks(tmp_path):
+    async def scenario():
+        main_calls = 0
+
+        def post(payload):
+            nonlocal main_calls
+            if "independent read-only final reviewer" in payload["messages"][0]["content"]:
+                return response("finish", {"passed": True, "summary": "QA read-only substitute", "issues": []})
+            main_calls += 1
+            if main_calls == 1:
+                return response("revise", {"supersede": ["failed-original"], "tasks": [],
+                    "reason": "A completed repair and real candidate assertion replace the failed original attempt"})
+            return response("finish", {"passed": True, "summary": "QA repaired candidate", "issues": []})
+
+        source, store, run, runtime, engine = environment(tmp_path, post)
+        failed = {**task("failed-original", writes=("a.py",)), "status": "failed", "result": {"error": "original failure preserved"}}
+        repaired = {**task("successful-repair", writes=("a.py",)), "status": "succeeded", "result": {"passed": True, "summary": "repair is complete"}}
+        store.update_run(run["id"], tasks=[failed, repaired], allow_commands=True)
+        command = await engine.command(run["id"], ["python", "-c", "import a;assert a.VALUE==1"], 10)
+        assert command["status"] == "passed"
+        delta = store.diff(run["id"])
+        store.update_run(run["id"], observations=[{"action": "diff", "result": delta}])
+        engine.start(run["id"])
+        await asyncio.wait_for(engine.tasks[run["id"]], 10)
+        saved = store.get_run(run["id"])
+        assert saved["status"] == "needs_review", saved.get("summary")
+        assert saved["tasks"][0]["status"] == "superseded"
+        assert saved["tasks"][0]["previous_status"] == "failed"
+        assert saved["tasks"][0]["result"] == failed["result"]
+        assert saved["tasks"][1] == repaired
+        assert not any(event["type"] == "dispatch" for event in store.events(run["id"]))
+        assert len(saved["commands"]) == 1 and runtime._post.call_count == 3
+        assert engine.admission.active == 0 and (source / "a.py").read_text().endswith("VALUE=1\n")
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("bad_arguments,original_status", [
+    ({"supersede": ["original"], "reason": "replace", "tasks": None}, "failed"),
+    ({"supersede": ["original"], "reason": "replace", "tasks": {}}, "failed"),
+    ({"supersede": ["original"], "reason": "replace", "tasks": False}, "failed"),
+    ({"supersede": ["original"], "reason": "replace", "tasks": ""}, "failed"),
+    ({"supersede": ["original"], "reason": "replace", "tasks": [
+        task("first-valid", writes=("b.py",)), task("second-invalid", dependencies=("missing",))]}, "failed"),
+    ({"supersede": "original", "reason": "replace", "tasks": []}, "failed"),
+    ({"supersede": ["does-not-exist"], "reason": "replace", "tasks": []}, "failed"),
+    ({"supersede": ["original"], "reason": "", "tasks": []}, "failed"),
+    ({"supersede": ["original"], "reason": True, "tasks": []}, "failed"),
+    ({"supersede": ["original"], "reason": "x" * 4001, "tasks": []}, "failed"),
+    ({"supersede": ["original"], "reason": "   ", "tasks": []}, "failed"),
+    ({"supersede": ["original"], "reason": "replace", "tasks": []}, "running"),
+    ({"supersede": [], "reason": "no-op", "tasks": []}, "failed"),
+])
+def test_invalid_revision_never_partially_changes_the_original_graph(tmp_path, bad_arguments, original_status):
+    async def scenario():
+        holder, calls = {}, 0
+
+        def post(_):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return response("revise", bad_arguments)
+            holder["store"].update_run(holder["id"], stop_requested=True)
+            return response()
+
+        _, store, run, runtime, engine = environment(tmp_path, post)
+        holder.update(store=store, id=run["id"])
+        graph = [{**task("original", writes=("a.py",)), "status": original_status,
+                  "result": {"error": "must preserve first receipt"}},
+                 {**task("successful", writes=("b.py",)), "status": "succeeded", "result": {"passed": True}}]
+        store.update_run(run["id"], tasks=graph)
+        engine.start(run["id"])
+        await asyncio.wait_for(engine.tasks[run["id"]], 8)
+        assert store.get_run(run["id"])["tasks"] == graph
+        events = store.events(run["id"])
+        assert any(event["type"] == "action_rejected" for event in events)
+        assert not any(event["type"] in ("plan_revision", "dispatch") for event in events)
+        assert engine.admission.active == 0 and runtime._post.call_count == 2
+    asyncio.run(scenario())

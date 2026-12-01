@@ -40,6 +40,8 @@ For a truncated long line continue with next_start_line AND next_start_column.
 delegate {tasks:[{id:"unique-id",title:"specific instruction",read_paths:["file"],
  write_paths:["file"],depends_on:[],priority:0}]};
 revise {supersede:["failed-or-pending-id"],reason:"why replaced",tasks:[new tasks]};
+If an existing successful repair already replaces the failed work, revise may use
+tasks:[] to supersede obsolete failures without creating redundant work.
 edit {operations:[{op:"replace",path:"file",old:"exact text",new:"replacement",
  expected_sha256:"hash from read"}]}; create uses op:"create",content; delete uses
 op:"delete"; rename uses op:"rename",path,to. All write operations belong inside the
@@ -71,6 +73,19 @@ delete {op:"delete",path,expected_sha256}, rename {op:"rename",path,to,expected_
 
 class LocalPaused(Exception):
     pass
+
+
+def charged_tokens(call):
+    """Keep legacy known usage and active reservations in the same ledger."""
+    usage = call.get('usage', {}).get('total_tokens')
+    known = usage if type(usage) is int and usage >= 0 else 0
+    charge = call.get('budget_charge_tokens')
+    if type(charge) is int and charge >= 0:
+        return max(charge, known)
+    if type(usage) is int and usage >= 0:
+        return usage
+    reserved = call.get('reserved_tokens')
+    return reserved if type(reserved) is int and reserved >= 0 else 0
 
 
 class LocalWorkspaceEngine:
@@ -129,8 +144,9 @@ class LocalWorkspaceEngine:
         try:
             run = self.store.get_run(run_id)
             segment = {'id': uuid.uuid4().hex, 'implementation_sha256': self.implementation_sha256,
-                       'prompt_version': 'local-agent@3', 'model': self.runtime.settings['model'],
-                       'base_url': self.runtime.settings['base_url'], 'allow_commands': run.get('allow_commands', False)}
+                       'prompt_version': 'local-agent@4', 'model': self.runtime.settings['model'],
+                       'base_url': self.runtime.settings['base_url'], 'allow_commands': run.get('allow_commands', False),
+                       'budget_tokens_limit': run.get('budget_tokens_limit', 240000)}
             self.store.update_run(run_id, execution_segments=run.get('execution_segments', []) + [segment])
             self.event(run_id, 'execution_segment', '记录本次执行实现与模型配置', data=segment)
             job = asyncio.create_task(coroutine)
@@ -168,7 +184,7 @@ class LocalWorkspaceEngine:
                 await self.stop(run_id)
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)
 
-    def resume(self, run_id, allow_commands=None):
+    def resume(self, run_id, allow_commands=None, max_tokens=None):
         run = self.store.get_run(run_id)
         if run.get('unknown_settlement'):
             raise ValueError('在途模型用量或结果未知，保留现场；不能自动重发')
@@ -181,12 +197,24 @@ class LocalWorkspaceEngine:
             raise ValueError('该本地工作区已有活动任务')
         if any(item.get('status') in ('running', 'interrupted') for item in run.get('commands', [])):
             raise ValueError('存在未核对的中断命令，不能自动重跑；请检查候选并新建任务')
+        if max_tokens is not None:
+            if type(max_tokens) is not int or not 16000 <= max_tokens <= 1000000:
+                raise ValueError('工单 token 预算须为 16000 至 1000000 的整数')
+            used = sum(charged_tokens(call) for call in run.get('model_calls', []))
+            if max_tokens <= used:
+                raise ValueError('新预算必须高于已记账用量；历史消耗不会清零')
         changes = {'status': 'queued', 'stop_requested': False}
         if allow_commands is not None:
             changes['allow_commands'] = allow_commands
+        if max_tokens is not None:
+            changes['budget_tokens_limit'] = max_tokens
         lease = self.admission.acquire('local_workspace_resume')
         try:
             self.store.update_run(run_id, **changes)
+            if max_tokens is not None and max_tokens != run.get('budget_tokens_limit', 240000):
+                self.event(run_id, 'budget_adjusted', '用户明确调整工单预算后继续', 'user', data={
+                    'previous_limit': run.get('budget_tokens_limit', 240000), 'new_limit': max_tokens,
+                    'previous_usage_tokens': used, 'reason': 'explicit_resume_input'})
             self.event(run_id, 'resumed', '保留候选、成功任务和历史工具观察后继续')
             self.start(run_id, lease)
         except BaseException:
@@ -212,7 +240,9 @@ class LocalWorkspaceEngine:
     async def request(self, run_id, agent_id, prompt, observations, task=None, retry_of=None):
         run = self._check(run_id)
         calls = run.get('model_calls', [])
-        if len(calls) >= 60 or sum(c.get('usage', {}).get('total_tokens', 0) for c in calls) >= 240000:
+        token_limit = run.get('budget_tokens_limit', 240000)
+        spent = sum(charged_tokens(call) for call in calls)
+        if len(calls) >= 60 or spent >= token_limit:
             raise LocalPaused('已达到本工单模型预算，候选和全部记录保留')
         context = {'requirement': run['requirement'], 'messages': run.get('messages', []),
                    'task': {key: value for key, value in task.items() if key not in ('observations', 'result')} if task else None,
@@ -225,20 +255,23 @@ class LocalWorkspaceEngine:
                 'result_summary': str((item.get('result') or {}).get('summary', (item.get('result') or {}).get('error', '')))[:1000]
             } for item in run.get('tasks', [])]
         # Trim complete oldest observations, never silently truncate a source fragment.
+        context_budget_bytes = min(80000, max(0, token_limit - spent - 12288))
         removed = 0
-        while len(json.dumps(context, ensure_ascii=False).encode('utf-8')) > 80000 and len(context['observations']) > 1:
+        while len(json.dumps(context, ensure_ascii=False).encode('utf-8')) > context_budget_bytes and len(context['observations']) > 1:
             context['observations'] = context['observations'][1:]
             removed += 1
         if len(json.dumps(context, ensure_ascii=False).encode('utf-8')) > 80000:
             raise ValueError('单次相关片段超过 80000 字节，请减小读取范围')
         identity = uuid.uuid4().hex
         reservation = len(json.dumps(context, ensure_ascii=False).encode('utf-8')) + 12288
-        if sum(c.get('budget_charge_tokens', c.get('reserved_tokens', 0)) for c in calls) + reservation > 240000:
+        if spent + reservation > token_limit:
             raise LocalPaused('模型输入和输出预算预留不足，保留候选')
         record = {'id': identity, 'agent_id': agent_id, 'task_id': task and task['id'],
                   'status': 'sending', 'usage_known': False, 'context_bytes': len(json.dumps(context, ensure_ascii=False).encode('utf-8')),
                   'removed_observations': removed, 'sources': self._redact(context), 'usage': {},
-                  'reserved_tokens': reservation, 'prompt_version': 'local-agent@3', 'retry_of': retry_of}
+                  'reserved_tokens': reservation, 'prompt_version': 'local-agent@4', 'retry_of': retry_of,
+                  'budget_tokens_limit': token_limit, 'context_budget_bytes': context_budget_bytes,
+                  'omission_reason': 'remaining_token_budget' if context_budget_bytes < 80000 else 'context_byte_limit'}
         calls.append(record)
         self.store.update_run(run_id, model_calls=calls)
         self.event(run_id, 'model_request', '按需上下文已登记，准备模型调用', agent_id,
@@ -565,19 +598,29 @@ Reject incomplete requirements, regressions, removed tests, fake test evidence o
                 action, args = output['action'], output.get('arguments', {})
                 try:
                     if action in ('delegate', 'revise'):
+                        current = self.store.get_run(run_id)
                         if action == 'revise':
-                            current = self.store.get_run(run_id)
-                            graph = current.get('tasks', [])
+                            graph = [dict(task) for task in current.get('tasks', [])]
                             identities = args.get('supersede', [])
-                            if not args.get('reason') or any(t['status'] == 'running' for t in graph if t['id'] in identities):
+                            reason = args.get('reason')
+                            definitions = args.get('tasks', [])
+                            if not isinstance(identities, list) or any(not isinstance(i, str) for i in identities):
+                                raise ValueError('替换任务必须为任务 id 列表')
+                            if not isinstance(definitions, list):
+                                raise ValueError('新增任务必须为列表；纯替换使用空列表')
+                            if not isinstance(reason, str) or not reason.strip() or len(reason) > 4000 or any(t['status'] == 'running' for t in graph if t['id'] in identities):
                                 raise ValueError('替换计划需要理由，不能替换在途任务')
                             if set(identities) - {t['id'] for t in graph}:
                                 raise ValueError('替换任务不存在')
                             for task in graph:
                                 if task['id'] in identities:
-                                    task.update(previous_status=task['status'], status='superseded', superseded_reason=args['reason'])
-                            self.store.update_run(run_id, tasks=graph)
-                        graph = self._validate_graph(self.store.get_run(run_id), args['tasks'])
+                                    task.update(previous_status=task['status'], status='superseded', superseded_reason=reason)
+                            if definitions:
+                                graph = self._validate_graph({**current, 'tasks': graph}, definitions)
+                            elif not identities:
+                                raise ValueError('计划调整应替换任务或新增任务')
+                        else:
+                            graph = self._validate_graph(current, args['tasks'])
                         self.store.update_run(run_id, tasks=graph)
                         self.event(run_id, 'plan_revision', '主 Agent 动态调整分工', data={'tasks': graph})
                         result = await self._dispatch(run_id)

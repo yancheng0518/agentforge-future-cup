@@ -1,6 +1,6 @@
-# 本地工作区重构契约（LW-A1，修订 3）
+# 本地工作区重构契约（LW-A1，修订 4）
 
-2026-12-01。状态：修订 3，一期工程接口冻结，架构代码走查完成，真实模型及完整行为待独立 QA 评审。本文的规范性走查不代表实现或真实模型验收已经通过。
+2026-12-01。状态：修订 4，一期工程 `7cab4fe` 后补最近打开与单路径 Git 差异合同，架构代码走查完成，真实模型及完整行为按阶段准入文件逐项验收。本文的规范性走查不代表所有产品交付已经通过。
 
 ## 范围与调用链基线
 
@@ -40,7 +40,8 @@
 - `GET /api/local-workspaces/{id}/tree?path=&offset=&limit=`：直接子项，返回 `entries/next_cursor/truncated/skipped/exclusions`，不返回正文。
 - `GET /api/local-workspaces/{id}/search?q=&mode=content|filename&path=&offset=&limit=`：文字关键词或文件名检索，返回路径、行号、有限片段和截断来源；二进制不可当文本检索。
 - `GET /api/local-workspaces/{id}/file?path=&start_line=1&limit=200&start_column=0`：返回 `path/encoding/newline/sha256/size/start_line/end_line/total_lines/content/truncated/next_start_line/next_start_column`；正文最多 16000 UTF-8 字节，超长行按列续读，普通读取按行续读。二进制返回元数据和 `binary=true`。
-- `GET /api/local-workspaces/{id}/git`：参数化 `git status --porcelain`、HEAD 和有限 diff；非 Git 返回 `kind=directory`，不报伪造状态。
+- `GET /api/local-workspaces/{id}/git`：只返回参数化 `git status --porcelain` 与 HEAD 等元数据，不带 diff 正文；状态本身限 16000 UTF-8 字节并报告截断，非 Git 返回 `kind=directory`。
+- `GET /api/local-workspaces/{id}/git-diff?path=&offset=0&limit=12000`：读取原 Git 一个 literal 文件路径的 HEAD→工作树差异，包含 staged 和 unstaged；unborn 分支退至 index。offset/next_cursor 以 Unicode 字符计，单页正文同时限 16000 UTF-8 字节；返回 `source=original_git/path/diff/start_cursor/end_cursor/next_cursor/truncated/total_characters/diff_sha256/head`，跨页先核同一 diff_sha256，防止源变化导致混合分页。未跟踪正文通过 read_file 读取。越界、排除、链接拒绝，命令带 `--no-optional-locks/--literal-pathspecs/--no-ext-diff/--no-textconv`。
 - `POST /api/local-workspaces/{id}/runs`：需求、预算、命令权限及客户端幂等键，创建任务开始时基线和候选；不得因刷新重复发模型请求。
 - `GET /api/local-runs/{run_id}`、`events?after=`、`diff?cursor=`：包含候选指纹、任务/工具/命令证据和应用状态，不携带全项目正文。
 - `POST /api/local-runs/{run_id}/messages`：`message` 与可选稳定 `message_id`；相同键重放返回原记录，键相同而内容不同 409。请求模型记录消费过的消息 ID；运行中调整范围需新的计划修订。
@@ -67,7 +68,7 @@
 
 控制器动作是 `tool/dispatch/edit/verify/finish/stop/cancel_pending`；worker 使用相同观察循环但受读写权限限制。首版可限制每 worker 的工具轮数和每轮响应大小，超出返回分页提示，不截断后宣称已完整读取。未读片段不能由宿主暗中加入整理、复核、修复或最终审查。
 
-一期 Prompt 记录为 `local-agent@1`，包含主 Agent、受限 worker 与独立只读 reviewer。主 Agent 最多 28 轮、worker 每任务最多 14 轮、reviewer 最多 8 轮；总模型请求最多 60 次、总预算 240000 tokens、单次输出 4096 tokens。请求按相关上下文 UTF-8 字节数加 12288 作保守预算预留，结算后按真实 usage 记账，未知结算暂停。模型上下文最多 80000 UTF-8 字节，过量时只删除完整的最旧 observation，并记录删除数量；单个仍过量的观察不伪装完整。协议错误当前停止本轮，不自动重复发送。更细的失败模板分类为后续计划，不能声称已实现。
+一期后续 Prompt 记录为 `local-agent@2`，包含主 Agent、受限 worker 与独立只读 reviewer。主 Agent 最多 28 轮、worker 每任务最多 14 轮、reviewer 最多 8 轮；总模型请求最多 60 次、总预算 240000 tokens、单次输出 4096 tokens。请求按相关上下文 UTF-8 字节数加 12288 作保守预算预留，结算后按真实 usage 记账，未知结算暂停。模型上下文最多 80000 UTF-8 字节，过量时只删除完整的最旧 observation，并记录删除数量；单个仍过量的观察不伪装完整。已知 usage 的 JSON/协议错误允许一次格式重试，保留原响应并用 retry_of 关联；第二次仍错即停止。未知 usage 不重试。格式修复不计代码修复。更细的失败模板分类仍为后续计划，不能声称已实现。
 
 ## 调度、准入与取消
 
@@ -137,3 +138,6 @@
 - 修订 3（一期冻结）：根完成共享 admission、同工作区创建/恢复互斥、命令前后指纹资格、Windows Job 和输出排空上限、规范路径作用域、worker 上下文去重、预算预留、独立只读模型审查、reviewer 工具归属、必填应用指纹和消息幂等键。架构岗位逐项从源码复核其存在；最终运行结论由独立 QA 给出。
 - 架构岗位在副本内真实文件系统复测 `tests/test_local_workspace_store.py`：18 passed / 18.92s，证据 `.agentforge/local-refactor-architecture/store-junit.xml`，包括脏/未跟踪 Git、超过旧上限、路径越界/junction、二进制/旧编码、源目录冲突、新增删除重命名、失败后重试、两个硬退出恢复场景和长路径。此为存储行为测试，没有模型调用，不能代替官方工程实跑。
 - 原项目独立只读复核：`git --no-optional-locks -c core.fsmonitor=false -C D:\未来杯 diff --quiet --no-ext-diff --no-textconv HEAD --` 返回 0，原 HEAD 仍为 `cd78fc2b6206eb091ddb0f33e3db59ac1b3772ae`。原与副本正式 ZIP 均为 `92671c650602aca1fca74b81101d6bd56e5571c04bb2fed1103f0a0bf894a426`。根的 612 项比较记录为空 missing/different，但未保存开工前逐项字节 SHA；该记录允许 CRLF 归一化，故不能称为原目录所有字节的独立初始指纹证明，也不覆盖未跟踪文件或运行服务状态。
+- 修订 4：依据真实协议错误补充一次已结算格式重试，并保留历史失败；依据独立复核把 Git 状态改 metadata-only，提供单个 literal 路径的字符/UTF-8 双限分页及 diff 指纹；最近打开由显式用户打开动作复用登记更新，重复登记不重置规则。架构自测中文 diff 80199 字符，15 页拼回与原 Git 输出完全一致、其他 dirty 正文不出现。QA 独立复验另留回执；不能把自测当独立签字。
+- 第五工单 `.agentforge/local-refactor-architecture/empty-project/preregister.json` 已在模型调用前冻结：0 文件初始目录、标准库番茄钟状态机/CLI、13 项外置维护者断言；参考正控制 13 项及项目 6 项通过后恢复空基线。控制是零模型调用，官方创建及交互闭环待独立 QA。
+- 全量平台 pytest 已记录 1078 passed、291 subtests passed；后续修订的 focused 回执与源码哈希应随阶段准入文档核对。隔离例外已更正：旧 wsl backend 的健康探针曾唤起原发行版，不能扩写 tracked/ZIP 未改结论为所有环境状态未变。

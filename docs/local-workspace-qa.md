@@ -149,8 +149,28 @@ $env:AGENTFORGE_DATA_DIR = 'D:\未来杯\重构工作区\AgentForge\.agentforge\
 - Python 症状修复：run `67496cebe69c4e94ba0754d5121b4561`，指纹 `8c37fab907597f2e9ae77a0dec7638894961c8dc84d4297d87cac4597fb1b74d`。v3 私有断言和既有回归均通过；审查原始 Python 代码确认数量乘法、正整数及 bool 拒绝，运费 API 保留。应用前 source clone 与预注册基线一致；总负责人实际 apply 后，QA 在真实 source clone 再次执行私有断言及回归通过。
 - Node 新功能：run `759ffc6a15b346cebdd842e7c59b1710`，指纹 `487868d319eca7aa693520da218a3c2606da572c83c18edef15bf4eaacb0660d`。私有断言及真实 `node --test` 均通过，代码确认先按名称前缀筛选再分页、原数组不变。总负责人实际 apply 后，真实 source clone 私有断言与回归再次通过。
 - Python 跨文件功能：run `6fa2703b3dac45eca6a6a0b0cdfb50b8`，指纹 `990f4753f0e67501b231df4b526b4a169801bc739d686327b6eeb1223c0340ac`。私有函数/CLI 断言及实际 unittest 回归通过，source clone 应用后再验通过。精度限制：实现容许约 1e-9 K 的微小负浮点误差并钳为零；冻结断言验证普通的绝对零度以下输入，没有建立极小精度的严格语义保证。
-- Node 大目录故障修复：run `147ae264889b4e94b9f1c46875a92b77`，指纹 `762cfa53a7f93558c39be925e1c70b5b1d47cc24862df1142728b18f984057f2`。私有断言与真实 Node 回归均通过；实际基线 47 文件、305559 字节，所有 28 次模型记录的最大上下文 18706 字节，没有完整 7200 字符 padding 正文；42 个无关 padding 文件哈希保持一致。仅两个实现文件及一个新增测试发生变化。source clone 应用后复验尚待追加。
+- Node 大目录故障修复：run `147ae264889b4e94b9f1c46875a92b77`，指纹 `762cfa53a7f93558c39be925e1c70b5b1d47cc24862df1142728b18f984057f2`。私有断言与真实 Node 回归均通过；实际基线 47 文件、305559 字节，所有 28 次模型记录的最大上下文 18706 字节，没有完整 7200 字符 padding 正文；42 个无关 padding 文件哈希保持一致。仅两个实现文件及一个新增测试发生变化。总负责人实际 apply 后，QA 对真实 source clone 私有断言及 Node 回归再次通过，应用指纹与 committed 回执一致。
 
 每项通过前独立检查：私有 suite SHA 与 v3 预注册一致；原 baseline manifest 一致；候选文件独立重算指纹与 diff、已通过命令、review 一致；所有模型用量已知；记录的所有模型 sources 不含私有 suite 路径或完整源码；执行前后候选指纹及源目录预期字节不变。通过记录分别保存于 `.agentforge/local-refactor-live/batch-20261201-b/<case>/independent-acceptance.json`；应用后复验保存 `post-apply-independent-acceptance.json`。
 
 本批包含宿主实现失败及已知用量的模型格式失败/恢复，不能表述为四项首轮无故障成功。Python 派发后的 list 结果触发宿主 `.get` 错误已保留并修复，后续恢复保留成功任务；Node 非 JSON 尾标记失败已保留，格式重试独立记录，不归作代码测试失败。早期批次 a 的停止与失败也保留，不能计入通过。
+
+## 后续修订候选与隔离纠正
+
+64 项对 `7cab4fe` 的签字不自动覆盖之后的代码。之后的实现增加了 Git 状态只读元数据、按单文件与 Unicode 字符游标分页 diff、显式打开触发最近项目排序、主控恢复时的任务图元数据、命令回执按 status 优先显示，以及执行源码归档。最终修订候选需重新终验。
+
+- 独立 Git/恢复相邻验收为 `17 passed, 43 deselected`（39.31s），证据 `git-context-second.txt`。真实大脏 Git 工程的状态不含正文；超过 200000 字节的单路径 HEAD→worktree diff（包含 staged 与 unstaged）按最多 16000 UTF-8 字节逐页返回，Unicode 游标、diff_sha256 一致，全文串接与独立 Git 命令完全相同。另覆盖 excluded、越界、junction、非 Git、无效分页、长文件名状态截断、公开 API offset 映射和最近项目不被轮询改序。
+- Git 首轮 `git-first-pytest.txt` 的唯一失败是测试误要求第一页必须出现新增行 marker；合法 Git diff 第一页为删除行。经独立架构复核，将 marker 判据移到全文拼接后，不改变逐页预算、游标、源指纹或全文精确匹配判据。它是测试夹具缺陷，未算为产品缺陷。
+- 真实停止/恢复相邻替身验收确认：恢复后的主控能看到已保存任务的 succeeded/interrupted 状态、依赖与文件范围；图元数据不含其他子 Agent 的观察/文件正文；worker 请求不包含其他 worker 的任务图或正文，成功任务不因恢复被隐式重新派发。
+- 命令显示回归在 `frontend/tests/localWorkspace.test.ts`：真实回执可能为 `timed_out` 且父进程 exit_code=0；此时显示超时，failed/interrupted 也不被退出码 0 覆盖。命令通过但自改源码时显示需要重新验证。`npm test` 为 127 passed、0 failed，证据 `frontend-final-v2.txt`。
+- 隔离纠正：总负责人核查到开工 WSL 为 Stopped、后续为 Running，旧 Runtime 的 wsl 健康检查/启动预检可唤起原发行版。因此不能声称全程 WSL 状态不变；总负责人已向用户说明，并将专用启动服务显式改为 native。未以停止或重建原发行版来掩盖该事件。当前 native 服务健康回执在 `.agentforge/local-refactor-dev/native-health.json`。
+- 本岗位的 native 前向边界反例为 `2 passed`（2.77s，`native-first.txt`）：在替身里同时提供 docker/wsl，完整 lifespan 与健康路径只探测/调用 Docker，分别覆盖 native 引擎可用与不可用，连 `which('wsl')` 都未调用，无真实 WSL 操作、无模型调用。这证明修正后的命令选择边界，不是对过去机器状态的追溯证明。
+- 最终全部 local 修订版终验为 `79 passed in 100.60s`，退出码 0，无失败/跳过。输入源码/测试哈希先冻结于 `final-local-v3-input-hashes.json`，实际日志/JUnit 为 `final-local-v3-pytest.txt` / `final-local-v3-junit.xml`。命令显式使用副本数据根、native 后端和副本内独立 basetemp。
+- 架构岗位已对 Git、recency、native 与前端回执新增夹具再次签字。其建议的自定义规则保留补查亦实际通过：重复登记以触发显式打开后 `private-cache` 自定义 exclusions 仍保留，内容搜索仍不返回排除正文，0 模型；证据 `custom-rules-explicit-open.txt` 与 `custom-rules-explicit-open/evidence.json`。此项是额外实际检查，不重复计入 79 项。
+
+## 第五项空目录工程预注册审查
+
+- 预注册：`.agentforge/local-refactor-architecture/empty-project/preregister.json`，私有套件实际 SHA-256 为 `f10bce709cfc8ef8ae5495198c084f167ab3b4e48c9bd39a58f26c250d34c723`，与预注册一致。
+- 独立审阅确认 13 条维护者断言与需求一致：严格整数/bool 拒绝、精确阶段边界与跨周期 carry、暂停时仍验证 tick 输入、暂停/恢复不重置、最终 JSON CLI、非法参数非零退出、至少 6 个真实通过的 unittest 方法。
+- 已核查 `maintainer-private/control-evidence.json`：空基线负控制失败、参考实现私有 13/13 和项目 6/6 通过，最后恢复为空目录，0 模型调用。批准该冻结夹具用于官方创建工程验收，未将参考控制计为真实模型结果。
+- 官方运行及停止/补充/恢复的真实证据由总负责人执行；候选与应用后维护者验收待实际工单到达后独立签署。

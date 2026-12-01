@@ -103,3 +103,27 @@ Node 真实工单进入 needs_review 后，实际6项项目命令与独立模型
 总负责人另安排第五项独立空目录真实交互验收，等待冻结路径、需求、补充内容与时点；会在该工单验证浏览器实际提交、补充、停止、已知结算、离开返回及恢复，不改变先前四项条件。UX-LW-001 后端分类说明和已知用量格式重试已返修，旧失败原文保留；尚无新同类失败终态供本岗位浏览器复验，不能据源码走查单独签此项。
 
 截至本记录，无 P1 已证实问题；UX-LW-002/003/004 返修通过，UX-LW-001 待同类失败复验，另有明确未验证项，不能将整轮 UI 标为全部通过。
+
+## 第五项真实空目录交互验收：执行记录
+
+根负责人正式冻结代码 `09e1378` 和 `empty-project/interaction-preregister.json` 后，本岗位才启动。服务8011采用 native 配置，不访问原 WSL。项目为 `.agentforge/local-refactor-architecture/empty-project/project`，开工0文件；只读取公开 requirement.txt 与预注册 metadata，没有读取 maintainer-private 用例。
+
+通过实际浏览器输入路径、登记项目、逐字填入 requirement.txt、勾选本机候选命令许可、点击开始开发。POST回执 workspace=`79f2ae1b60dc4b96971d6c3f12354c61`、run=`6946954a25e84d669f13c89abfa1caf2`、baseline_manifest=0、allow_commands=true，requirement 与冻结文件 trim 后相同。截图 `empty-run-created.png`，实际浏览器操作脚本 `empty-create.js` 只含公开需求。
+
+观察首个实际 dispatch（事件565、impl-core、UTC12:00:28）后，通过页面只发送一次冻结补充：
+
+> 再补充 README.md：说明 Python 标准库运行命令、tick 驱动方式、暂停/恢复示例，以及实际运行测试的命令。不要引入第三方依赖。
+
+实际消息键 `a7227510-3589-4ed2-94bd-411c62f0f69a`；随后页面只点击一次停止。停止请求回执 initially stopping、尚有1个 sending；本岗位没有立即恢复。后续状态 stopped、9次记录中8个 accepted/usage_known、1个 not_sent/usage_known，unknown_settlement=false，没有 sending。候选 `cli.py/timer.py`、指纹 `9483024546e120850aafba32fdeda44ccb4f25088b7312c4f35d39843b40b286`、事件至599均保留。证据 `empty-supplement-stop.txt`、`empty-stopped-settlement.txt`、`empty-stopped.png`。
+
+通过页面“所有本地工作区”离开，点击最近项目“UX 空目录番茄钟”，在开发工单下拉框选择同run。公开GET核对同一 run/candidate/fingerprint/messages，旧event ID全部存在；补充仍仅1条，allow_commands仍true。之后在页面仅点击一次“继续任务”，实际 resume POST `{allow_commands:true}`，回执同run queued，旧9次调用记录保留。证据 `empty-return-resume.txt`、`empty-returned-stopped.png`、`empty-resumed.png`。
+
+以上证明真实浏览器提交、运行中补充、停止、已知结算、离开返回和显式恢复的执行链；最终功能、README、命令、审查和应用仍待后续真实结果与独立 QA，不据操作成功提前宣称代码通过。浏览器 trace 从提交前持续记录。
+
+### 第五项本轮终态：预算受阻，未应用
+
+真实 run 在恢复后进行到33次模型记录，unknown_settlement=false，最新命令通过，但历史两次命令失败保留；生成测试断言错误由真实工具回执反馈，再由后续 worker 修正。此行为属于生成测试修正，不自动计为实现缺陷自修复。两个先前失败子任务仍在图中，后续成功任务不掩盖失败。
+
+终态 blocked，摘要为“模型输入和输出预算预留不足，保留候选”。本岗位没有无变化连续点击恢复，没有应用。界面在1440和390正确显示受阻、候选和下一步入口，不虚报已完成。已实际点击“导出当前记录”，下载为 `empty-blocked-export.json`。截图 `empty-blocked-desktop.png`、`empty-blocked-mobile.png`。
+
+当前交互序列可独立签字，空目录项目最终代码交付不能签字；后续修订预算/上下文/计划后应保留本次失败与原配置。浏览器 trace 在此终态停止，压缩包 `output/playwright/local-workspace-ux/empty-interaction-trace.zip` 包含本次 trace/network 及其引用的 resources，没有打包其他会话全部资源。
