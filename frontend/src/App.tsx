@@ -7,11 +7,12 @@ import { getRunSummary, getTestEvidence, runTitle, runUserMessage } from './conv
 import { AutonomousDetails, AutonomousThread, awaitsCancellation } from './AutonomousRun'
 import { CollaborationGraph } from './CollaborationGraphView'
 import { ProjectWorkspace } from './ProjectWorkspace'
+import { LocalWorkspace } from './LocalWorkspace'
 import { awaitsProjectPublication } from './projects'
 import { buildDynamicRequest, collaborationModeLabel, displayStatus, dynamicData, dynamicTitle, executionEventMessage, INTELLIGENT_COLLABORATION_LABEL, isAutonomous, mergeHistory, needsReview, normalizeAutonomous, runEndpoint, SERIAL_FALLBACK_STOPPED_LABEL } from './autonomous'
 import type { DynamicExport, DynamicRecord } from './autonomous'
 
-type View = 'tasks' | 'projects' | 'agents' | 'knowledge'
+type View = 'tasks' | 'projects' | 'local' | 'agents' | 'knowledge'
 type Panel = 'changes' | 'validation' | 'activity' | 'project' | 'graph' | null
 type RunReadError = { id: string; kind: 'missing' | 'temporary'; message: string }
 const stateNames: Record<string, string> = { queued: '等待开始', running: '进行中', succeeded: '已完成', failed: '执行失败', blocked: '执行受阻', needs_human: '需要处理', pending: '待执行', skipped: '已跳过', cancelled: '已撤销' }
@@ -29,6 +30,7 @@ const printable = (value: unknown) => typeof value === 'string' ? value : JSON.s
 const timestamp = (value?: string) => value ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(value)) : ''
 const selectedFromLocation = () => new URLSearchParams(window.location.hash.slice(1)).get('task')
 const projectFromLocation = () => new URLSearchParams(window.location.hash.slice(1)).get('project')
+const localFromLocation = () => new URLSearchParams(window.location.hash.slice(1)).has('workspace')
 
 function Icon({ name, size = 18 }: { name: string; size?: number }) {
   const paths: Record<string, ReactNode> = {
@@ -66,7 +68,7 @@ function Review({ step }: { step: Step }) {
 }
 
 export default function App() {
-  const [view, setView] = useState<View>(() => projectFromLocation() !== null ? 'projects' : 'tasks')
+  const [view, setView] = useState<View>(() => localFromLocation() ? 'local' : projectFromLocation() !== null ? 'projects' : 'tasks')
   const [selectedProject, setSelectedProject] = useState<string | null>(() => projectFromLocation() || null)
   const [projectDraft, setProjectDraft] = useState('')
   const [health, setHealth] = useState<Health | null>(null)
@@ -185,7 +187,7 @@ export default function App() {
         setRun(null); setRunReadError(null); setError(''); setNotice('')
       }
       selection.current = id; navigationVersion.current++; setSelectedRun(id)
-      setSelectedProject(projectId || null); setProjectDraft(''); setView(projectId !== null ? 'projects' : 'tasks'); setPanel(null)
+      setSelectedProject(projectId || null); setProjectDraft(''); setView(localFromLocation() ? 'local' : projectId !== null ? 'projects' : 'tasks'); setPanel(null)
     }
     window.addEventListener('hashchange', navigate)
     return () => window.removeEventListener('hashchange', navigate)
@@ -416,6 +418,7 @@ export default function App() {
   const navigation = <>
     <div className="sidebar-brand"><Icon name="forge" size={23} /><span>AgentForge</span><button className="icon-button mobile-only" aria-label="关闭导航" onClick={() => setMobileNav(false)}><Icon name="close" /></button></div>
     <button className="new-task" onClick={newTask}><Icon name="plus" /><span>新任务</span></button>
+    <button className={`nav-row ${view === 'local' ? 'selected' : ''}`} onClick={() => { navigate('local'); window.location.hash = 'workspace=' }} aria-current={view === 'local' ? 'page' : undefined}><Icon name="folder" /><span>本地工作区</span></button>
     <button className={`nav-row ${view === 'projects' ? 'selected' : ''}`} onClick={() => { setProjectDraft(''); openProject(null) }} aria-current={view === 'projects' ? 'page' : undefined}><Icon name="folder" /><span>项目</span></button>
     <button className="nav-row" onClick={() => setSearchOpen(value => !value)} aria-expanded={searchOpen}><Icon name="search" /><span>搜索任务</span><kbd>Ctrl K</kbd></button>
     {searchOpen && <input ref={searchInput} className="history-search" aria-label="搜索历史任务" placeholder="搜索需求或任务名称" value={search} onChange={event => setSearch(event.target.value)} />}
@@ -428,8 +431,8 @@ export default function App() {
     <aside className="sidebar desktop-sidebar" inert={modalPanelOpen}>{navigation}</aside>
     <dialog aria-label="任务导航" className="mobile-navigation" ref={mobileDialog} inert={modalPanelOpen} onCancel={() => setMobileNav(false)} onClose={() => setMobileNav(false)}>{mobileNav && navigation}</dialog>
     <div className="main-shell">
-      <header className="workspace-header" inert={modalPanelOpen}><div className="header-leading"><button className="icon-button mobile-only" aria-label="打开任务导航" onClick={() => setMobileNav(true)}><Icon name="panel" /></button><button className="project-label" onClick={() => view === 'projects' ? openProject(null) : setPanel(panel === 'project' ? null : 'project')}><Icon name="folder" size={17} /><span>{run && !autonomousRun ? '历史示例项目' : 'Python 项目'}</span><Icon name="chevron" size={12} /></button><span className="header-divider">/</span><span className="header-title">{view === 'projects' ? '项目工作区' : view === 'agents' ? 'Agent 设置' : view === 'knowledge' ? '知识资料' : missingRun ? '任务不可用' : run ? titleOf(run) : selectedRun ? '读取任务…' : '新任务'}</span></div><button className={`environment-button ${!health?.sandbox.available ? 'warning-text' : ''}`} onClick={() => setEnvironmentOpen(value => !value)} aria-expanded={environmentOpen}><span className={`connection-dot ${health?.sandbox.available ? 'connected' : ''}`} /><span>{loading ? '连接中' : !health ? '未连接' : health.sandbox.available ? '环境就绪' : '需要启动隔离环境'}</span><Icon name="settings" size={15} /></button></header>
-      {environmentOpen && <section className="environment-details" aria-label="运行环境" inert={modalPanelOpen}><div><strong>运行环境</strong><button className="text-button" disabled={refreshing} onClick={() => void refresh()}><Icon name="refresh" size={14} />{refreshing ? '检查中…' : '重新检查'}</button></div><p>{health ? '后端已连接' : '后端未连接'} · {health?.sandbox.available ? 'Docker 隔离环境可用' : health?.sandbox.reason ?? '请启动项目的前后端服务。'}</p><p>{liveReady ? `DeepSeek 官方模型 ${health?.model.model}。${health?.model.verified ? '当前服务已验证模型调用。' : '已读取本地配置；实际可用性以本次调用结果为准。'}` : '请在服务器配置部署方自备的 DeepSeek 官方 API Key（DEEPSEEK_API_KEY）后重新连接。'}</p></section>}
+      <header className="workspace-header" inert={modalPanelOpen}><div className="header-leading"><button className="icon-button mobile-only" aria-label="打开任务导航" onClick={() => setMobileNav(true)}><Icon name="panel" /></button><button className="project-label" onClick={() => view === 'local' ? (window.location.hash = 'workspace=') : view === 'projects' ? openProject(null) : setPanel(panel === 'project' ? null : 'project')}><Icon name="folder" size={17} /><span>{view === 'local' ? '本机项目' : run && !autonomousRun ? '历史示例项目' : 'Python 项目'}</span><Icon name="chevron" size={12} /></button><span className="header-divider">/</span><span className="header-title">{view === 'local' ? '本地工作区' : view === 'projects' ? '项目工作区' : view === 'agents' ? 'Agent 设置' : view === 'knowledge' ? '知识资料' : missingRun ? '任务不可用' : run ? titleOf(run) : selectedRun ? '读取任务…' : '新任务'}</span></div><button className={`environment-button ${view !== 'local' && !health?.sandbox.available ? 'warning-text' : ''}`} onClick={() => setEnvironmentOpen(value => !value)} aria-expanded={environmentOpen}><span className={`connection-dot ${health?.sandbox.available ? 'connected' : ''}`} /><span>{loading ? '连接中' : !health ? '未连接' : view === 'local' ? '本机命令需许可' : health.sandbox.available ? '环境就绪' : '需要启动隔离环境'}</span><Icon name="settings" size={15} /></button></header>
+      {environmentOpen && <section className="environment-details" aria-label="运行环境" inert={modalPanelOpen}><div><strong>运行环境</strong><button className="text-button" disabled={refreshing} onClick={() => void refresh()}><Icon name="refresh" size={14} />{refreshing ? '检查中…' : '重新检查'}</button></div><p>{health ? '后端已连接' : '后端未连接'} · {view === 'local' ? '目录浏览不需要 Docker；候选命令使用本机权限，需明确允许。' : health?.sandbox.available ? 'Docker 隔离环境可用' : health?.sandbox.reason ?? '请启动项目的前后端服务。'}</p><p>{liveReady ? `DeepSeek 官方模型 ${health?.model.model}。${health?.model.verified ? '当前服务已验证模型调用。' : '已读取本地配置；实际可用性以本次调用结果为准。'}` : '请在服务器配置部署方自备的 DeepSeek 官方 API Key（DEEPSEEK_API_KEY）后重新连接。'}</p></section>}
       {displayedError && <div className="message error-message" role="alert" inert={modalPanelOpen}><Icon name="alert" /><span>{displayedError}</span><button className="text-button" onClick={() => { void refresh(); setPollVersion(value => value + 1) }}>重新连接</button><button className="icon-button" aria-label="关闭错误提示" onClick={() => {
         setError('')
         if (currentReadError?.kind === 'temporary') setRunReadError(null)
@@ -438,7 +441,7 @@ export default function App() {
       <div className="workspace-content">
         <main className={`conversation-main ${!selectedRun && view === 'tasks' ? 'is-new' : ''}`} inert={modalPanelOpen}>
           {view === 'tasks' && run && typeof run.project_id === 'string' && <div className="project-run-return"><button className="text-button" onClick={() => { setProjectDraft(''); openProject(run.project_id as string) }}>← 返回项目与版本</button><span>{object(run.publication).status === 'saved' ? `本次修改已保存为版本 ${object(run.publication).number ?? ''}` : object(run.publication).status === 'conflict' ? '版本冲突，候选与执行记录已保留' : object(run.publication).status === 'failed' ? '版本保存失败，候选与执行记录已保留' : running ? '正在基于项目版本开发' : '查看项目当前版本与本次执行记录'}</span></div>}
-          {view === 'projects' ? <ProjectWorkspace projectId={selectedProject} initialRequirement={projectDraft} onSelectProject={id => { setProjectDraft(''); openProject(id) }} onOpenRun={openProjectRun} canDevelop={!!health && liveReady && !!health.sandbox.available} canExecute={!!health?.sandbox.available} environmentReason={!health ? '请先连接后端服务。' : !health.sandbox.available ? '请先启动 Docker 隔离环境。' : !liveReady ? '请在服务器配置 DeepSeek 官方 API Key。' : ''} /> : view !== 'tasks' ? <><div className="detail-intro"><p>{view === 'agents' ? '这些设置只用于保留的历史工作流。新任务由主 Agent 按需创建子 Agent，不使用此处的固定角色。' : '这是原有工作区的知识资料；新任务的需求和验收标准会在对应运行中单独保存。'}</p></div><Management view={view} /></> : !selectedRun ? <div className="new-conversation">
+          {view === 'local' ? <LocalWorkspace canDevelop={!!health && liveReady} modelReason={!health ? '请先连接后端服务。' : !liveReady ? '请在服务器配置 DeepSeek 官方 API Key。' : ''} /> : view === 'projects' ? <ProjectWorkspace projectId={selectedProject} initialRequirement={projectDraft} onSelectProject={id => { setProjectDraft(''); openProject(id) }} onOpenRun={openProjectRun} canDevelop={!!health && liveReady && !!health.sandbox.available} canExecute={!!health?.sandbox.available} environmentReason={!health ? '请先连接后端服务。' : !health.sandbox.available ? '请先启动 Docker 隔离环境。' : !liveReady ? '请在服务器配置 DeepSeek 官方 API Key。' : ''} /> : view !== 'tasks' ? <><div className="detail-intro"><p>{view === 'agents' ? '这些设置只用于保留的历史工作流。新任务由主 Agent 按需创建子 Agent，不使用此处的固定角色。' : '这是原有工作区的知识资料；新任务的需求和验收标准会在对应运行中单独保存。'}</p></div><Management view={view} /></> : !selectedRun ? <div className="new-conversation">
             <div className="welcome"><div className="welcome-mark"><Icon name="forge" size={32} /></div><h1>想做些什么？</h1><p>描述需求，主 Agent 会智能分工，根据子 Agent 的进展调整计划。</p></div>
             <form className="composer" onSubmit={startRun}>
               <label className="sr-only" htmlFor="task-request">描述你的需求</label><textarea id="task-request" ref={input} value={draft} onChange={event => setDraft(event.target.value)} placeholder="描述想实现的功能、输入输出和需要注意的情况…" rows={3} maxLength={8000} onKeyDown={event => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }} />

@@ -19,6 +19,7 @@ from .runtime import MODEL_KEY_REQUIRED, Runtime
 from .storage import Store
 from .task_catalog import TASKS, list_tasks, snapshot_task
 from .autonomous_api import mount_autonomous
+from .local_api import mount_local_workspaces
 
 
 class AgentInput(BaseModel):
@@ -59,6 +60,7 @@ def create_app(root=None, data_dir=None, runtime=None):
     apply_lock = asyncio.Lock()
 
     async def drain(app):
+        await app.state.local_engine.close()
         await app.state.autonomous_engine.close()
         active = [task for task in engine.tasks.values() if not task.done()]
         for task in active:
@@ -68,6 +70,8 @@ def create_app(root=None, data_dir=None, runtime=None):
 
     @asynccontextmanager
     async def lifespan(app):
+        app.state.local_workspaces.recover()
+        app.state.local_engine.recover()
         store.recover_interrupted()
         autonomous = app.state.autonomous_engine
         project_intents = app.state.project_intents()
@@ -86,6 +90,7 @@ def create_app(root=None, data_dir=None, runtime=None):
     app = FastAPI(title="AgentForge local workbench", version="0.1.0", lifespan=lifespan)
     app.state.store, app.state.engine, app.state.runtime = store, engine, runtime
     mount_autonomous(app, root, data_dir)
+    mount_local_workspaces(app, root, data_dir)
     origins = ["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:8000", "http://localhost:8000"]
     ui_port = int(os.environ.get("AGENTFORGE_UI_PORT", "8000"))
     if not 1024 <= ui_port <= 65535:

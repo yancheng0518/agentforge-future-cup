@@ -28,3 +28,6 @@ submission/upload/
 submission/*.zip
 submission/*.zip.sha256
 submission/credentials/
+.playwright-cli/
+output/playwright/local-workspace-frontend/
+output/playwright/local-workspace-ux/
