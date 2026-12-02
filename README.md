@@ -1,6 +1,14 @@
 # AgentForge 多智能体开发工作台
 
-> 在仓库根目录运行 `powershell -ExecutionPolicy Bypass -File .\一键启动.ps1`。脚本安装依赖、构建前端、尝试启动 Docker 并打开工作台。无 Key 时可浏览随包回放。 [部署与复现指南](docs/deploy-and-reproduce.md)
+> 本地工作区入口：在本目录运行 `powershell -ExecutionPolicy Bypass -File .\scripts\start-local-workspace.ps1`，启动后打开 `http://127.0.0.1:8011`。首次启动可加 `-Setup` 安装锁定依赖并构建界面；端口占用时用 `-Port 8012`。默认使用本目录独立数据根及 native 后端，不唤起已有 WSL 发行版。
+
+## 关联真实本机项目
+
+打开“本地工作区”，输入已有 Git、普通目录或空目录的绝对路径。工作台按需列目录、检索、分段读取，在独立候选中开展多 Agent 开发，展示任务依赖、工具、文件差异、真实命令和审查记录。用户审查应用时逐文件核对原目录基线，冲突会保留候选和恢复记录。
+
+首批端到端验收覆盖 Python、Node.js 的五个受控本地工程；其他语言可浏览检索，执行结果以实际环境和回执为准。候选命令使用明确许可的本机权限，默认需要用户勾选许可，当前不是面向恶意代码的隔离沙箱。旧快照、历史工单和版本下载入口保留。
+
+本轮验收范围、历史失败与限制见 [工程进度](docs/local-workspace-progress.md)、[独立 QA](docs/local-workspace-qa.md) 和 [发行准入](docs/local-workspace-acceptance-gates.md)。下文带日期的旧原型、Docker 与历史演示说明按各自时期保留，不作为新工作区的普遍成功率或性能证据。
 
 > 真实模型任务直连 DeepSeek 官方 `deepseek-flash`。部署方自备官方 API Key，通过 `DEEPSEEK_API_KEY` 配置。 [模型接入](docs/model-access.md) · [DeepSeek 密钥管理](https://platform.deepseek.com/api_keys)
 

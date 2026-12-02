@@ -174,3 +174,36 @@ $env:AGENTFORGE_DATA_DIR = 'D:\未来杯\重构工作区\AgentForge\.agentforge\
 - 独立审阅确认 13 条维护者断言与需求一致：严格整数/bool 拒绝、精确阶段边界与跨周期 carry、暂停时仍验证 tick 输入、暂停/恢复不重置、最终 JSON CLI、非法参数非零退出、至少 6 个真实通过的 unittest 方法。
 - 已核查 `maintainer-private/control-evidence.json`：空基线负控制失败、参考实现私有 13/13 和项目 6/6 通过，最后恢复为空目录，0 模型调用。批准该冻结夹具用于官方创建工程验收，未将参考控制计为真实模型结果。
 - 官方运行及停止/补充/恢复的真实证据由总负责人执行；候选与应用后维护者验收待实际工单到达后独立签署。
+
+## 2026-12-02 接续验收：finish 协议与分类
+
+- 保留昨日 `finish-protocol-first.txt` 的首次结果：1 failed、5 passed。唯一产品失败是已有真实命令 `passed` 时，主 Agent 返回 `passed:false`，宿主却反馈“当前候选尚无通过的真实测试命令”；该问题属于审查/协议分类错误，不是项目测试失败。测试预期未改。
+- 实现修正后，独立新进程复测原 6 项为 **6 passed、43 deselected、8.03s**。证据为 `finish-protocol-retest-20261202.txt`、对应 JUnit 与 `finish-protocol-retest-20261202-input-hashes.json`。缺 `arguments` 的顶层 finish 会保留原响应和真实用量、只执行一次格式重试；连续两次不合规不发送第三次；缺字段或主 Agent 审查未通过不会否认已记录的真实测试；未收尾任务保留原失败回执并反馈实际任务 ID。
+- 随后全部 engine 与 budget 相邻检查为 **67 passed、60.74s**，证据 `finish-budget-adjacent-20261202.txt` 与对应 JUnit。覆盖完整派发/局部编辑/真实命令/diff/只读 reviewer 主控链、格式重试、未知结算不可恢复、取消/停止及名额释放、任务图恢复、worker 上下文隔离、预算旧账/在途预留、整观察压缩、显式预算边界和原子计划修订。
+- 两次命令均显式使用副本 `.venv`、独立 `AGENTFORGE_DATA_DIR` 和 basetemp、`AGENTFORGE_DOCKER_BACKEND=native`。模型传输全部为明确替身；实际命令为维护者编写的受控 Python 断言，不计官方模型成绩。运行后输入文件哈希与运行前清单一致，见 `finish-budget-adjacent-20261202-post-hashes.json`。
+- 第五空目录工单仍须按冻结的 480000-token 继续预注册完成最终只读模型审查、私有 13 项及 README 补充、真实应用与应用后复验。上述平台通过不等于该工单已经交付通过。
+
+## 2026-12-02 第五工单的候选及应用后验收
+
+- 工单 `6946954a25e84d669f13c89abfa1caf2` 在保留停止、两次预算受阻和协议错位记录后，以显式 480000-token 上限完成收尾。最终 43 条调用记录，用量全部已知、无在途，已知 tokens 为 302191；不得表述为首轮无故障成功或用作单/多 Agent 性能比较。
+- 候选指纹 `b958730c2d1d2f2fb33aa6d3a86f5f5dfd8c2db5aa0834cc8cafe9969da0f6c6`。预注册私有套件 SHA 未变，13 项维护者断言和实际项目 unittest 9 项通过；原 source clone 仍为空基线，候选/已通过命令/模型只读审查指纹一致，所有模型 sources 均无私有 suite 路径或完整代码。候选签字位于 `.agentforge/local-refactor-live/empty-project/independent-acceptance.json`。
+- 在私有套件之外，QA 另读 README、timer/CLI/测试源码，并实际执行文档中的初始 CLI 和暂停/恢复序列，JSON 输出均正确；标准库限制、显式 tick、不等待真实时间及测试命令均与冻结补充一致。证据 `empty-readme-acceptance-20261202.json`，已映射到候选签字。通用 helper 旧 `v3` source 标签仅作元数据更正为单独 empty-project 预注册，原始 attempt 保存，13 个断言未改。
+- UX 对真实审查弹框签字后，总负责人实际应用四个文件，application ID 为 `8890136dd7e34543b10343cd2611bebd`。QA 对真实 source clone 执行应用后验收：首次私有结果 12 项逻辑断言通过，嵌套项目测试触发冻结 5 秒超时；单独项目 9 项随后通过。完整原失败在 `empty-private-post-apply-20261202.txt` 及签字目录的 attempt/previous 回执。该首次失败不删除、不记作模型代码修复。
+- 在并行的全部 local QA 回归结束后，对同候选、同私有套件 SHA、同命令和同 5 秒阈值只重试一次，13 项私有及 9 项项目测试通过。README 应用后字节与候选签字一致，两条文档 CLI 在实际 source clone 再执行通过。最终 `post-apply-independent-acceptance.json` 为 `passed=true/POST_APPLY_VERIFIED`，包含 README 复验指针、应用凭证和首次失败引用。两份首次失败 receipt 文件共享同一 maintainer command ID，只计一次失败尝试。
+- QA 曾在私有 helper 尚运行时提前读取待生成 canonical 文件，出现 `FileNotFoundError`；依赖步骤随后改为等待前一步完成。该 QA 编排错误、已完成的 README 命令及修正保存在 `empty-post-apply-orchestration-20261202.json`，不作为产品失败或额外私有套件尝试。
+- 当前完整 local 核心同候选复验为 **117 passed、196.38s**，证据 `final-local-v5-20261202.txt`、JUnit、输入/运行后哈希；全部输入源/测试哈希一致。117 批次仍早于下述 UTF-16 BE 修正，不能自动覆盖编码修订。
+
+## 编码保持缺陷 LW-QA-UTF16-01
+
+- 严重度 P1，受影响入口是本地候选文本 edit（局部补丁及全内容替换）。真实 BE BOM `FEFF` 在编辑后变为 `FFFE`，文本字节序随平台默认 codec 改成 LE；该行为违背已约定的原编码/字节保持，不是模型效果问题。
+- 独立四个 LE/BE × 局部/全内容反例冻结在 `test_utf16_bom_endianness_and_other_bytes_survive_edit_and_apply`。首次 **2 failed、2 passed**（4.00s），BE 两项失败，LE 两项正控制通过；来源和其他文件字节不变。原结果 `utf16-first-20261202.txt/JUnit`，每个 fixture 另保存 `utf16-byte-evidence.json` 的原/期望/实际前缀和 SHA。
+- 测试只约束可观察的 BOM、端序、CRLF 和未改文件字节，以及工具正文不含 BOM 字符；不强制内部编码标签。应用部分使用明确标注的 synthetic review receipt，零模型调用、零候选代码执行，不计官方工单验收。
+- 总负责人复核并最小修正 `_decode/_content` 后，由 QA 重新执行同四项与完整 store/API 相邻回归；结果待追加。在该已发现数据保持缺口复验前，整体工程材料门控不提前放行。
+
+### UTF-16 修正复验与工程签字
+
+- 原 LE/BE × 局部/全内容四项不改判据，连同完整 store/API 相邻回归，独立新进程结果为 **28 passed、29.43s**，无失败或跳过。证据 `utf16-retest-20261202.txt/JUnit`，运行前后业务源及测试哈希一致，见 `utf16-retest-20261202-input-hashes.json` 与 `utf16-retest-20261202-post-hashes.json`。
+- BE 原字节序与 BOM、LE、CRLF、未改文件、工具正文无 BOM 字符均通过；包含明确 synthetic gate 的 fixture 实际写回字节也正确。五项官方工程代码和私有断言未因这次平台修正变化，没有新增模型调用，不能宣传成新的 UTF-16 官方模型效果试验。
+- **工程准入通过，可开始新版材料制作。** 五项实际工程均已完成候选与应用后独立签字；平台依据是预算/协议修订前全量 1113 项及 291 子测试、之后同源 finish/budget 67 项及全部 local 117 项、最后编码修订 28 项相邻检查，分批、分候选列示，不累加为一个成功率或冒称同一版本一次全量通过。
+- 机器可读签字 `.agentforge/local-refactor-qa/engineering-acceptance-20261202.json` 记录五个实际 run ID、应用后证明、当前工作树源哈希、各批次范围及历史失败。原超时、宿主/协议/预算失败、UTF-16 首败、QA 编排失误和 WSL 唤起例外均保留。
+- **尚未签署最终发行包。** 新 ZIP 解压、全部文档与 PPT 逐页核对、视频实际播放、相对链接与部署/实跑入口、个人资料排除及源/证据一致性仍需在最终候选产出后独立评委验收；材料制作放行不等于最终交付完成。

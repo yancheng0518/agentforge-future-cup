@@ -428,3 +428,48 @@ def test_recent_workspace_order_changes_only_after_explicit_open_not_polling(tmp
     reopened = store.register(str(source), name="first")
     assert reopened["id"] == first["id"]
     assert store.list_workspaces()[0]["id"] == first["id"]
+
+
+@pytest.mark.parametrize("encoding,bom", [("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")])
+@pytest.mark.parametrize("edit_mode", ["partial", "full_content"])
+def test_utf16_bom_endianness_and_other_bytes_survive_edit_and_apply(tmp_path, encoding, bom, edit_mode):
+    """Encoding is an observable byte contract, not a platform default codec."""
+    import json
+
+    store, source = make_store(tmp_path)
+    original_text = "名称=旧值\r\nsecond=保留\r\n"
+    updated_text = "名称=新值\r\nsecond=保留\r\n"
+    original = bom + original_text.encode(encoding)
+    expected = bom + updated_text.encode(encoding)
+    (source / "settings.txt").write_bytes(original)
+    sentinel = b"UNTOUCHED=1\r\n"
+    (source / "untouched.txt").write_bytes(sentinel)
+    workspace = store.register(str(source))
+    read = store.read_file(workspace["id"], "settings.txt")
+    assert read["binary"] is False and "名称=旧值" in read["content"]
+    assert not read["content"].startswith("\ufeff")
+    run = store.create_run(workspace["id"], "Preserve UTF-16 byte order", idempotency_key="qa-utf16-bom-001")
+    operation = {"type": "edit", "path": "settings.txt", "expected_sha256": read["sha256"]}
+    if edit_mode == "partial":
+        operation.update(old_text="旧值", new_text="新值")
+    else:
+        operation["content"] = updated_text
+    store.change(run["id"], [operation])
+    actual = (candidate(run) / "settings.txt").read_bytes()
+    (tmp_path / "utf16-byte-evidence.json").write_text(json.dumps({
+        "encoding": encoding, "edit_mode": edit_mode,
+        "original_prefix_hex": original[:14].hex(), "expected_prefix_hex": expected[:14].hex(),
+        "actual_prefix_hex": actual[:14].hex(), "candidate_bytes_match": actual == expected,
+        "expected_sha256": hashlib.sha256(expected).hexdigest(), "actual_sha256": hashlib.sha256(actual).hexdigest(),
+        "source_unchanged": (source / "settings.txt").read_bytes() == original,
+        "scope": "Real filesystem with explicit synthetic review/apply gate; zero model calls or candidate execution"
+    }, indent=2), encoding="utf-8")
+    assert (source / "settings.txt").read_bytes() == original
+    assert (candidate(run) / "untouched.txt").read_bytes() == sentinel
+    assert actual == expected
+    candidate_read = store.read_file(workspace["id"], "settings.txt", run_id=run["id"])
+    assert "名称=新值" in candidate_read["content"] and not candidate_read["content"].startswith("\ufeff")
+    fingerprint = prepare_synthetic_review(store, run["id"])
+    assert apply(store, run["id"], fingerprint)["status"] == "applied"
+    assert (source / "settings.txt").read_bytes() == expected
+    assert (source / "untouched.txt").read_bytes() == sentinel

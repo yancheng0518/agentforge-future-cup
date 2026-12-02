@@ -132,9 +132,9 @@ def _atomic_json(path, value):
 
 def _decode(data):
     if data.startswith(b"\xff\xfe"):
-        encoding = "utf-16"
+        encoding = "utf-16-le"
     elif data.startswith(b"\xfe\xff"):
-        encoding = "utf-16"
+        encoding = "utf-16-be"
     elif data.startswith(b"\xef\xbb\xbf"):
         encoding = "utf-8-sig"
     elif b"\x00" in data:
@@ -142,7 +142,8 @@ def _decode(data):
     else:
         encoding = "utf-8"
     try:
-        text = data.decode(encoding)
+        payload = data[2:] if encoding in ("utf-16-le", "utf-16-be") else data
+        text = payload.decode(encoding)
     except UnicodeError:
         try:
             encoding, text = "gb18030", data.decode("gb18030")
@@ -790,7 +791,12 @@ class LocalWorkspaceStore:
             if previous is not None and "\r\n" in previous:
                 content = content.replace("\r\n", "\n").replace("\n", "\r\n")
         try:
-            return content.encode(encoding or "utf-8")
+            encoded = content.encode(encoding or "utf-8")
+            if encoding == "utf-16-le":
+                return b"\xff\xfe" + encoded
+            if encoding == "utf-16-be":
+                return b"\xfe\xff" + encoded
+            return encoded
         except UnicodeError:
             raise WorkspaceError("encoding_error", "新内容不能用原文件编码保存。") from None
 

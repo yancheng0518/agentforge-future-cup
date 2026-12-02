@@ -157,3 +157,25 @@ Node 真实工单进入 needs_review 后，实际6项项目命令与独立模型
 本段再次真实blocked：总39条记录、219713已知tokens、unknown=false，摘要仍“模型输入和输出预算预留不足，保留候选”。最新命令通过，原两次命令失败保留，候选指纹b958…0f6c6未变；未取得最终独立审查/应用资格。本岗位按冻结条件停止，不反复点击继续。已实际导出 `empty-context-blocked-export.json`，留 `empty-context-blocked-terminal.txt`、桌面与手机终态截图。这个结果不能写成“同预算成功完成”。
 
 公开记录还显示前两条新增响应将finish的summary/passed/issues置于顶层，没有arguments；宿主默认读取空arguments后反馈成“当前候选尚无通过真实测试命令”，尽管已有通过回执。已交负责人定位协议归一化/严格拒绝与错误分类，避免将协议字段错位混为代码测试失败。此发现来自真实公开模型内容及工具观察，不修改维护者标准。
+
+## 2026-12-02 接续：显式480000预算恢复与真实审查
+
+本岗位新独立会话为 `local-workspace-ux-resume`，证据根 `output/playwright/local-workspace-ux-resume/`。原39条公开导出、219713已知tokens、blocked/unknown=false、候选b958…0f6c6已独立核对，原文件SHA及旧消息/event IDs记入 `resume-baseline-receipt.json`。只在根明确native服务就绪、QA协议focused通过、追加代码冻结后才操作；旧480k预注册的计划SHA与今天代码不相同，已事前上报并使用追加冻结 `continuation-code-freeze-20261202.json`，不覆盖旧预注册。
+
+实际从工作台首页点击“本地工作区”，最近“UX 空目录番茄钟”，选择同工单6946954a25e84d669f13c89abfa1caf2。真正装载 `index-DmWqiA6F.js`。预算框填480000，浏览器值480000、badInput=false、valid=true，然后仅点击一次“继续任务”。实际网络唯一resume为200，body严格为 `{allow_commands:true,max_tokens:480000}`（`resume-post-body.txt`）。没有补充新需求、重发旧消息或执行额外命令。
+
+公开记录独立核对 budget_adjusted 事件734：previous_limit=240000、new_limit=480000、previous_usage_tokens=219713。新segment `aeff567eb9c3423d9af5d1f098dda233`，Prompt `local-agent@5`，实际4模块SHA `a71b19112cac83772e5361527b5adf642d61e0d7025c328737cff02cdf462733`。旧39调用、旧observations前缀、旧event前缀和唯一补充逐项不变，候选指纹仍为 `b958730c2d1d2f2fb33aa6d3a86f5f5dfd8c2db5aa0834cc8cafe9969da0f6c6`；详 `after480k-resume-check.json`。
+
+随后真实needs_review，43条请求记录、302191已知tokens、上限480000、unknown=false。UI显示真实9项unittest通过与独立模型审查，两个旧测试任务为“已调整任务”，原失败回执仍在详情/事件中，不改成成功。该过程不能写成原240000预算成功或首轮成功。
+
+真实应用弹框已在1440×900与390×844检查并实际查看截图：桌面550×311px居中；手机约358×332px，docWidth=390，两按钮均44px、无页面横溢，长指纹完整换行。弹框固定b958…0f6c6、同工单ID与实际差异。Escape关闭后openDialogs=0、焦点回“审查并应用到原目录”。截图 `modal-desktop.png`、`modal-mobile.png`。本岗位未点“确认应用”，已通知根可在私有QA签字后应用。
+
+中途一次组合工具返回UnknownProcessId且turn被打断；恢复后先读取实际snapshot，确认弹框尚未打开才继续只读检查，未重复resume。只观察到favicon.ico404，未出现新的业务API错误。
+
+本次签字覆盖显式调额、旧历史保留、真实终态和所列审查弹框/窄屏/返回焦点场景。功能13项私有断言、README与原目录应用由独立QA及根负责，本报告不代签。旧UX-LW-001的历史解析原文保留，新段没有同类格式失败终态，不能用本成功样本声称该失败类别的浏览器复验已完成；本次未发现新的P0/P1交互缺陷。
+
+### 第五真实应用后只读展示：通过
+
+总负责人在私有QA候选验收后完成实际应用，本岗位随后新开同一深链只读复核：页面标题“已应用”，绿色通知“此候选已应用”，无可访问的再次应用按钮。展开“完整差异与应用记录”，直接从UI可读JSON核对state=committed、application_id=`8890136dd7e34543b10343cd2611bebd`、b958…0f6c6指纹，written为README.md、cli.py、test_timer.py、timer.py四个新增文件。截图 `applied-desktop.png` 已实际视觉检查，回执 `applied-ui-verification.json`。
+
+诊断曾用全DOM查询搜到旧界面closed dialog内的隐藏确认按钮；可访问snapshot及实际截图均没有再次应用入口，不把隐藏节点当成可用控件。只读GET仍为43条记录、302191已知tokens、unknown=false。验收岗位未点确认应用、未发重复应用请求，独立私有/应用后代码复验以QA签字为准。专用浏览器会话已关闭，不影响本地服务。
