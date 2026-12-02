@@ -31,3 +31,4 @@ submission/credentials/
 .playwright-cli/
 output/playwright/local-workspace-frontend/
 output/playwright/local-workspace-ux/
+output/playwright/local-workspace-*/
