@@ -37,6 +37,20 @@ def write(root, relative, value):
     return path
 
 
+def test_explicit_node_maintainer_evidence_is_copied_without_execution(tmp_path):
+    root = tmp_path / 'synthetic-node-evidence'
+    root.mkdir()
+    relative = '.agentforge/frozen/node/maintainer-private/acceptance.mjs'
+    content = b'throw new Error("SYNTHETIC EVIDENCE MUST NOT EXECUTE");\n'
+    original = write(root, relative, content)
+    selected = package.supplemental_evidence(root, {'independent/node/acceptance.mjs': relative})
+    assert selected == [('independent/node/acceptance.mjs', original)]
+    destination = tmp_path / 'export' / selected[0][0]
+    export.copy_checked(selected[0][1], destination)
+    assert destination.read_bytes() == content
+    assert export.sha256(destination) == export.sha256(original)
+
+
 @pytest.fixture
 def fixture(tmp_path):
     root = tmp_path / 'synthetic repository 中文'

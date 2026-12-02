@@ -29,7 +29,7 @@ REQUIRED_SOURCE = {'backend/agentforge/app.py', 'backend/requirements-lock.txt',
 REQUIRED_MATERIAL_SUFFIXES = {'.pptx': 1, '.pdf': 2, '.mp4': 1}
 RESERVED_PACKAGE_FILES = {'index.html', 'engineering-gate.json', 'package-manifest.json'}
 EVIDENCE_SUFFIXES = {'.json', '.xml', '.txt', '.log', '.md', '.html', '.png', '.jpg', '.jpeg',
-                     '.py', '.zip', '.csv', '.sha256', '.pdf'}
+                     '.py', '.mjs', '.zip', '.csv', '.sha256', '.pdf'}
 
 
 def source_files(root):
@@ -152,11 +152,16 @@ def review_entry(gate, materials, credentials):
                     for destination, _ in materials)
     proofs = ''.join('<li><a href="06_%E8%B5%84%E8%B4%A8/' + quote(path.name) + '">' + html.escape(path.name) + '</a></li>'
                      for path in credentials)
+    independent = ''.join('<li><a href="' + quote('04_验证与证据/' + destination, safe='/') + '">' +
+                          html.escape(destination) + '</a></li>'
+                          for destination in sorted(gate.get('evidence_files', {}))
+                          if destination == 'independent/engineering-acceptance-20261202.json' or
+                          destination.endswith('/post-apply-independent-acceptance.json'))
     return '''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AgentForge 本地工作区候选评审入口</title>
 <style>body{max-width:1040px;margin:40px auto;padding:0 24px;font:17px/1.7 "Microsoft YaHei",sans-serif;color:#1f2d3d;background:#f2f7fc}h1,h2{color:#0b2e5c}section{padding:22px;background:white;margin:22px 0}a{color:#036db7}code{overflow-wrap:anywhere}</style>
 <h1>AgentForge 本地工作区候选评审入口</h1><p>本包为本地重构候选。历史失败、预算受阻及恢复记录保留在证据中；未对外提交。</p><p>代码提交 <code>''' + html.escape(gate['code_commit']) + '''</code></p>
 <section><h2>项目材料</h2><ul>''' + links + '''</ul></section>
-<section><h2>真实工单与独立验收</h2><p><a href="04_%E9%AA%8C%E8%AF%81%E4%B8%8E%E8%AF%81%E6%8D%AE/index.html">打开离线工单事件、模型来源、差异和真实命令记录</a></p><p><a href="04_%E9%AA%8C%E8%AF%81%E4%B8%8E%E8%AF%81%E6%8D%AE/export-manifest.json">导出清单与边界</a></p></section>
+<section><h2>真实工单与独立验收</h2><p><a href="04_%E9%AA%8C%E8%AF%81%E4%B8%8E%E8%AF%81%E6%8D%AE/index.html">打开离线工单事件、模型来源、差异和真实命令记录</a></p><p><a href="04_%E9%AA%8C%E8%AF%81%E4%B8%8E%E8%AF%81%E6%8D%AE/export-manifest.json">导出清单与边界</a></p><ul>''' + independent + '''</ul></section>
 <section><h2>部署与实跑</h2><p>先阅读随包安装与复现说明。在 <code>05_项目代码</code> 中执行 <code>powershell -ExecutionPolicy Bypass -File .\\scripts\\start-local-workspace.ps1 -Setup</code>。服务仅监听127.0.0.1，默认端口8011，数据写入包内独立的.agentforge/local-workspace-data。端口占用时指定-Port，启动器不会结束其他进程。</p><p>模型Key由部署者通过受支持的环境来源提供；本包不含Key。未配置Key时仍可查看离线证据。新本地项目命令使用明确许可的本机权限，默认启动不访问原WSL。</p></section>
 <section><h2>完整性</h2><p><a href="package-manifest.json">全部文件SHA-256清单</a></p><p><a href="engineering-gate.json">独立工程门控记录</a></p></section>''' + ('<section><h2>原样保存的参赛资质</h2><ul>' + proofs + '</ul></section>' if proofs else '') + '</html>'
 
