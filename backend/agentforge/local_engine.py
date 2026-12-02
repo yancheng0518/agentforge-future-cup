@@ -19,6 +19,8 @@ from .runtime import (ModelRequestBoundary, ModelRequestNotSent, ProviderHTTPErr
 
 PROMPT = '''You are AgentForge's main software-development agent for a real local project.
 Respond with one JSON object containing action and arguments. Never claim tests ran.
+Always use {"action":"NAME","arguments":{...}}. Put summary and passed inside
+arguments, never at the top level of the response.
 Use tools to observe before editing. No full-project source is supplied. Search and
 read only relevant line ranges. Respect the user's requirement and supplements.
 The default is intelligent multi-agent collaboration: after investigation and BEFORE
@@ -144,7 +146,7 @@ class LocalWorkspaceEngine:
         try:
             run = self.store.get_run(run_id)
             segment = {'id': uuid.uuid4().hex, 'implementation_sha256': self.implementation_sha256,
-                       'prompt_version': 'local-agent@4', 'model': self.runtime.settings['model'],
+                       'prompt_version': 'local-agent@5', 'model': self.runtime.settings['model'],
                        'base_url': self.runtime.settings['base_url'], 'allow_commands': run.get('allow_commands', False),
                        'budget_tokens_limit': run.get('budget_tokens_limit', 240000)}
             self.store.update_run(run_id, execution_segments=run.get('execution_segments', []) + [segment])
@@ -269,7 +271,7 @@ class LocalWorkspaceEngine:
         record = {'id': identity, 'agent_id': agent_id, 'task_id': task and task['id'],
                   'status': 'sending', 'usage_known': False, 'context_bytes': len(json.dumps(context, ensure_ascii=False).encode('utf-8')),
                   'removed_observations': removed, 'sources': self._redact(context), 'usage': {},
-                  'reserved_tokens': reservation, 'prompt_version': 'local-agent@4', 'retry_of': retry_of,
+                  'reserved_tokens': reservation, 'prompt_version': 'local-agent@5', 'retry_of': retry_of,
                   'budget_tokens_limit': token_limit, 'context_budget_bytes': context_budget_bytes,
                   'omission_reason': 'remaining_token_budget' if context_budget_bytes < 80000 else 'context_byte_limit'}
         calls.append(record)
@@ -298,7 +300,7 @@ class LocalWorkspaceEngine:
             raw = choice['message']['content']
             record['content'] = self._redact(raw)
             output = json.loads(raw)
-            if not isinstance(output, dict) or not isinstance(output.get('action'), str) or not isinstance(output.get('arguments', {}), dict):
+            if not isinstance(output, dict) or not isinstance(output.get('action'), str) or not isinstance(output.get('arguments'), dict):
                 raise ValueError('模型动作必须是 action/arguments JSON 对象')
             record['status'] = 'accepted'
         except (ModelRequestNotSent, LocalPaused) as exc:
@@ -628,15 +630,22 @@ Reject incomplete requirements, regressions, removed tests, fake test evidence o
                         result = await self.command(run_id, **args)
                     elif action == 'finish':
                         current = self.store.get_run(run_id)
+                        if type(args.get('passed')) is not bool or not isinstance(args.get('summary'), str):
+                            raise ValueError('finish 必须在 arguments 内提供 passed 布尔值和 summary 文本；顶层摘要不能代替动作参数')
+                        if args['passed'] is False:
+                            raise ValueError('主 Agent 审查尚未通过：' + args['summary'] + '；已记录的真实测试结果保持不变，请继续处理问题。')
                         if [message['id'] for message in current.get('messages', [])] != output['_message_ids']:
                             raise ValueError('收到新的用户补充，请读取并纳入需求后重新审查')
                         diff = self.store.diff(run_id)
                         commands = current.get('commands', [])
                         latest = next((c for c in reversed(commands) if c.get('candidate_fingerprint') == diff['fingerprint']), None)
-                        if args.get('passed') is not True or not latest or latest['status'] != 'passed':
+                        if not latest or latest['status'] != 'passed':
                             raise ValueError('当前候选尚无通过的真实测试命令，不能结束交付')
-                        if any(t['status'] not in ('succeeded', 'superseded') for t in current.get('tasks', [])):
-                            raise ValueError('子任务尚未全部成功，请处理失败或等待项')
+                        unfinished = [{'id': t['id'], 'status': t['status']} for t in current.get('tasks', [])
+                                      if t['status'] not in ('succeeded', 'superseded')]
+                        if unfinished:
+                            raise ValueError('子任务尚未收尾：' + json.dumps(unfinished, ensure_ascii=False)
+                                + '。若已有成功修复替代旧失败，请明确 revise{supersede:[旧id],reason:替代理由,tasks:[]}；不得把旧失败改成成功。')
                         if not any(o.get('action') == 'diff' and o.get('result', {}).get('fingerprint') == diff['fingerprint'] for o in observations):
                             raise ValueError('请先通过 diff 工具审查当前候选差异')
                         if args.get('issues'):

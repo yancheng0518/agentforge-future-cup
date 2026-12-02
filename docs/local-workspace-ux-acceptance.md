@@ -127,3 +127,33 @@ Node 真实工单进入 needs_review 后，实际6项项目命令与独立模型
 终态 blocked，摘要为“模型输入和输出预算预留不足，保留候选”。本岗位没有无变化连续点击恢复，没有应用。界面在1440和390正确显示受阻、候选和下一步入口，不虚报已完成。已实际点击“导出当前记录”，下载为 `empty-blocked-export.json`。截图 `empty-blocked-desktop.png`、`empty-blocked-mobile.png`。
 
 当前交互序列可独立签字，空目录项目最终代码交付不能签字；后续修订预算/上下文/计划后应保留本次失败与原配置。浏览器 trace 在此终态停止，压缩包 `output/playwright/local-workspace-ux/empty-interaction-trace.zip` 包含本次 trace/network 及其引用的 resources，没有打包其他会话全部资源。
+
+## 同预算继续的事前检查
+
+总负责人另冻结代码 `8dcf866`、服务8011 native 和 `empty-project/continuation-preregister-context.json`：同一第五run、33条历史记录/176316已知tokens、候选 `b958730c2d1d2f2fb33aa6d3a86f5f5dfd8c2db5aa0834cc8cafe9969da0f6c6`、相同需求/补充/私有验收，仍为240000总预算。计划只压缩最旧的完整 observations，不删除持久历史，不增加预算；继续时预算输入留空，保留原命令许可。进入下一真实模型段前，本岗位先在独立0模型命令样本检查非法输入，不在第五run试探非法预算。
+
+### 工单 UX-LW-005：非法数字字符串被当成留空恢复
+
+- 严重度：P1；状态：已交总负责人返工，第五次继续尚未执行。
+- 目标：非法预算不得触发恢复或模型调用；真正留空应保留原预算。
+- 入口/候选：workspace `7c2ef332bc104b7b9bff05eb708dc3c8`，0模型诊断 run `1d2e2ed05c39436b8e353b9371098724`，`index-FzB9pxr9.js`，390×844（已由实际截图和innerWidth/innerHeight复核）。
+- 安全准备：只对该诊断run的 `/resume` URL设置浏览器 route；若意外发请求，记录请求体并返回明确测试422，不转发后端。这样能验证客户端是否尝试POST，同时保证0模型工单不被有效预算启动。这是客户端请求反例，不是后端/模型成功证据。
+- 操作与结果：预算框输入15999、点击继续，显示范围错误，POST尝试0次；清空后键入字符 `e`，原生数字框 `value=''`、`validity.badInput=true`；再点击继续，产生1次POST尝试，payload仅 `{allow_commands:true}`。非法输入被误当成留空默认值。
+- 后端核对：仍 `blocked`、`model_calls=0`，没有实际恢复或模型费用。
+- 证据：`budget-invalid-first.txt`、`budget-string-invalid-first.png`。
+- 预期：原生 badInput 或保留的非法字符串应在客户端报错，不能尝试POST；真实空值继续语义保持不变。
+- 复验条件：同样本、同15999及e键入操作均0POST；清空后不对该0模型工单做有效恢复。确认新候选后再按已冻结计划，对第五run仅执行一次真正空预算继续，核对请求不含max_tokens且总cap仍240000。
+
+### UX-LW-005 修订2复验：通过
+
+真正 reload 为 `index-DmWqiA6F.js`；在390×844及1440×900重复同一0模型诊断样本、同一意外请求拦截保护。15999及原生 `badInput=true` 的e键入后均未尝试POST；清空后 `value=''`、`badInput=false`。后端仍blocked、0模型记录，未用有效预算启动该诊断工单。证据 `budget-invalid-retest.txt`、`budget-invalid-fixed-390.png`、`budget-invalid-fixed-1440.png`。旧失败证据保留，区分浏览器尝试与后端实际恢复。
+
+### 第五同240000预算继续：真实操作与终态
+
+复验后对第五run执行唯一一次继续。继续前33条记录、176316已知tokens、b958…0f6c6候选和唯一补充均与预注册相符；输入实际空且badInput=false。实际POST仅 `{allow_commands:true}`，没有max_tokens。回执同run queued、总cap仍240000，新 execution_segment `ad251cdb727e45159b4cb346084aeb62`，Prompt `local-agent@4`，实现SHA `28c558924e8063512c790da0bf10a5a89c15c83e071aef3f96b2494d80e0e243`。证据 `empty-same-budget-resume.txt` 与截图。
+
+上下文按剩余预算裁剪实际生效，新增6条请求的 removed_observations 依次为5、9、12、13、16、17，输入字节为49458、30941、11094、21700、10827、9371；每条记录均注明 remaining_token_budget，cap均240000。持久observations由原13条增加到19条，非删历史。对两份实际浏览器导出逐项比较，旧33条调用、旧observations前缀、旧event ID、候选路径及补充均不变，证据 `empty-context-history-check.json`。
+
+本段再次真实blocked：总39条记录、219713已知tokens、unknown=false，摘要仍“模型输入和输出预算预留不足，保留候选”。最新命令通过，原两次命令失败保留，候选指纹b958…0f6c6未变；未取得最终独立审查/应用资格。本岗位按冻结条件停止，不反复点击继续。已实际导出 `empty-context-blocked-export.json`，留 `empty-context-blocked-terminal.txt`、桌面与手机终态截图。这个结果不能写成“同预算成功完成”。
+
+公开记录还显示前两条新增响应将finish的summary/passed/issues置于顶层，没有arguments；宿主默认读取空arguments后反馈成“当前候选尚无通过真实测试命令”，尽管已有通过回执。已交负责人定位协议归一化/严格拒绝与错误分类，避免将协议字段错位混为代码测试失败。此发现来自真实公开模型内容及工具观察，不修改维护者标准。

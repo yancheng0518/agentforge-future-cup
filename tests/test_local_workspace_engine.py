@@ -624,3 +624,101 @@ def test_invalid_revision_never_partially_changes_the_original_graph(tmp_path, b
         assert not any(event["type"] in ("plan_revision", "dispatch") for event in events)
         assert engine.admission.active == 0 and runtime._post.call_count == 2
     asyncio.run(scenario())
+
+
+def top_level_finish_response():
+    value = response()
+    value["choices"][0]["message"]["content"] = json.dumps(
+        {"action": "finish", "summary": "QA misplaced finish fields", "passed": True})
+    return value
+
+
+def test_top_level_finish_fields_trigger_one_format_retry_before_correct_wrapper(tmp_path):
+    async def scenario():
+        outputs = iter([top_level_finish_response(), response("finish", {"passed": True, "summary": "wrapped correctly"})])
+        _, store, run, runtime, engine = environment(tmp_path, lambda _: next(outputs))
+        output = await engine.request(run["id"], "main", PROMPT, [])
+        assert output["arguments"] == {"passed": True, "summary": "wrapped correctly"}
+        calls = store.get_run(run["id"])["model_calls"]
+        assert [call["status"] for call in calls] == ["protocol_failed", "accepted"]
+        assert calls[1]["retry_of"] == calls[0]["id"]
+        assert "QA misplaced finish fields" in calls[0]["content"]
+        assert runtime._post.call_count == 2
+        assert len([event for event in store.events(run["id"]) if event["type"] == "format_retry"]) == 1
+    asyncio.run(scenario())
+
+
+def test_two_finish_responses_missing_arguments_fail_without_a_third_request(tmp_path):
+    async def scenario():
+        _, store, run, runtime, engine = environment(tmp_path, lambda _: top_level_finish_response())
+        engine.start(run["id"])
+        await asyncio.wait_for(engine.tasks[run["id"]], 6)
+        saved = store.get_run(run["id"])
+        assert saved["status"] == "failed" and saved["unknown_settlement"] is False
+        assert [call["status"] for call in saved["model_calls"]] == ["protocol_failed", "protocol_failed"]
+        assert runtime._post.call_count == 2 and "格式" in saved["summary"]
+        assert "尚无通过的真实测试" not in saved["summary"]
+        assert engine.admission.active == 0
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("first_arguments", [
+    {"summary": "missing passed field"},
+    {"passed": True},
+    {"passed": False, "summary": "main agent is not ready yet"},
+])
+def test_finish_protocol_or_review_failure_does_not_deny_a_real_passed_command(tmp_path, first_arguments):
+    async def scenario():
+        main_calls = 0
+
+        def post(payload):
+            nonlocal main_calls
+            if "independent read-only final reviewer" in payload["messages"][0]["content"]:
+                return response("finish", {"passed": True, "summary": "QA review", "issues": []})
+            main_calls += 1
+            return response("finish", first_arguments if main_calls == 1 else
+                            {"passed": True, "summary": "QA proper main finish", "issues": []})
+
+        _, store, run, runtime, engine = environment(tmp_path, post)
+        store.update_run(run["id"], allow_commands=True)
+        command = await engine.command(run["id"], ["python", "-c", "assert 2+2==4;print('QA actual test passed')"], 10)
+        assert command["status"] == "passed"
+        store.update_run(run["id"], observations=[{"action": "diff", "result": store.diff(run["id"])}])
+        engine.start(run["id"])
+        await asyncio.wait_for(engine.tasks[run["id"]], 10)
+        saved = store.get_run(run["id"])
+        assert saved["status"] == "needs_review", saved.get("summary")
+        rejections = [event["data"]["error"] for event in store.events(run["id"]) if event["type"] == "action_rejected"]
+        assert len(rejections) == 1
+        assert "尚无通过的真实测试" not in rejections[0]
+        assert saved["commands"][-1]["status"] == "passed"
+        assert saved["commands"][-1]["candidate_fingerprint"] == saved["verified_fingerprint"]
+        assert runtime._post.call_count == 3 and engine.admission.active == 0
+    asyncio.run(scenario())
+
+
+def test_finish_with_unclosed_tasks_reports_exact_ids_and_safe_supersede_syntax(tmp_path):
+    async def scenario():
+        holder, calls = {}, 0
+
+        def post(_):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                holder["store"].update_run(holder["id"], stop_requested=True)
+            return response("finish", {"passed": True, "summary": "QA main finish", "issues": []})
+
+        _, store, run, runtime, engine = environment(tmp_path, post)
+        holder.update(store=store, id=run["id"])
+        store.update_run(run["id"], allow_commands=True,
+                         tasks=[{**task("failed-visible", writes=("a.py",)), "status": "failed", "result": {"error": "retained"}}])
+        assert (await engine.command(run["id"], ["python", "-c", "assert True"], 10))["status"] == "passed"
+        store.update_run(run["id"], observations=[{"action": "diff", "result": store.diff(run["id"])}])
+        engine.start(run["id"])
+        await asyncio.wait_for(engine.tasks[run["id"]], 8)
+        rejection = next(event["data"]["error"] for event in store.events(run["id"]) if event["type"] == "action_rejected")
+        assert "failed-visible" in rejection and "tasks:[]" in rejection
+        assert "尚无通过的真实测试" not in rejection
+        assert store.get_run(run["id"])["tasks"][0]["status"] == "failed"
+        assert runtime._post.call_count == 2 and engine.admission.active == 0
+    asyncio.run(scenario())
